@@ -11,10 +11,14 @@
     standings: '<path d="M3 4h12M3 7.5h12M3 11h12M3 14.5h8"/>',
     delta: '<path d="M2.5 9h13"/><rect x="9" y="6" width="5" height="6" rx="1"/>',
     inputs: '<path d="M2 13l3-6 3 3 3-7 3 9 2-3"/>',
+    slipangles: '<path d="M2 5h2l2 2 2-1 2-3 2 6 2-1h2M2 12h3l2-2 2 1 2-2 2 4 2-1"/>',
+    balance: '<path d="M2 9h14M9 2.5v13M4 6l2-2 2 2M10 12l2 2 2-2"/>',
     fuel: '<rect x="3" y="3" width="8" height="12" rx="1.5"/><path d="M11 6l3 2v5a1.5 1.5 0 0 1-3 0M5 6h4"/>',
     radar: '<circle cx="9" cy="9" r="6.5"/><circle cx="9" cy="9" r="3"/><path d="M9 2.5V9l4.5 3"/>',
     trackmap: '<path d="M4 13c-2-2 0-5 2-6s3-4 6-3 4 4 1 6-2 4-4 4-3 0-5-1z"/>',
     session: '<path d="M4 16V2.5M4 3h9l-2 3 2 3H4"/>',
+    clock: '<circle cx="9" cy="9" r="6.5"/><path d="M9 5.5V9l2.5 1.5"/>',
+    music: '<path d="M7 13.5V4l8-1.5V12"/><circle cx="5" cy="13.5" r="2"/><circle cx="13" cy="12" r="2"/>',
     tyres: '<circle cx="9" cy="9" r="6.5"/><circle cx="9" cy="9" r="2.5"/>',
     weather: '<path d="M5.5 12.5a3 3 0 0 1 .4-6 4 4 0 0 1 7.6 1.2 2.4 2.4 0 0 1-.5 4.8z"/><path d="M7 15l-.6 1.4M10.5 15l-.6 1.4"/>',
     pit: '<path d="M3 15V5l6-2.5L15 5v10M7 15v-4h4v4"/>',
@@ -28,52 +32,33 @@
     digiflag: '<path d="M3.5 16V2.5"/><g fill="currentColor" stroke="none"><circle cx="7" cy="4.5" r="1"/><circle cx="10.5" cy="4.5" r="1"/><circle cx="14" cy="4.5" r="1"/><circle cx="7" cy="8" r="1"/><circle cx="10.5" cy="8" r="1"/><circle cx="14" cy="8" r="1"/></g>',
   };
   const CATALOG = [
-    { id: "relative", group: "Core", title: "Relative", desc: "Cars around you on track, with gaps", w: 380, h: 290, x: 1480, y: 560, on: true },
-    { id: "standings", group: "Core", title: "Standings", desc: "Classification with status icons", w: 530, h: 520, x: 24, y: 120, on: true },
-    { id: "delta", group: "Core", title: "Delta", desc: "Live delta to your best lap", w: 520, h: 72, x: 700, y: 96, on: true },
-    { id: "inputs", group: "Core", title: "Inputs", desc: "Throttle, brake, steering and gear", w: 420, h: 120, x: 752, y: 936, on: true },
-    { id: "fuel", group: "Core", title: "Fuel", desc: "Usage per lap and how much to add", w: 260, h: 170, x: 1640, y: 880, on: true },
-    { id: "timer", group: "Core", title: "Session timer", desc: "Time and laps remaining at a glance", w: 240, h: 110, x: 24, y: 24, on: false },
-    { id: "laplog", group: "Core", title: "Lap log", desc: "Every lap with sectors, delta and fuel", w: 380, h: 310, x: 24, y: 680, on: false },
-    { id: "lapgraph", group: "Core", title: "Lap times graph", desc: "Your laps against the cars around you", w: 420, h: 200, x: 1476, y: 340, on: false },
-    { id: "radar", group: "Awareness", title: "Radar", desc: "Cars alongside and close behind", w: 220, h: 220, x: 848, y: 472, on: true },
-    { id: "trackmap", group: "Awareness", title: "Track map", desc: "Everyone's position on the circuit", w: 300, h: 260, x: 1600, y: 24, on: false },
-    { id: "session", group: "Awareness", title: "Session", desc: "Flags, time remaining and position", w: 360, h: 60, x: 784, y: 24, on: true },
-    { id: "digiflag", group: "Awareness", title: "Digiflag", desc: "Trackside-style LED flag panel", w: 240, h: 150, x: 1180, y: 24, on: false },
-    { id: "blindspot", group: "Awareness", title: "Blind spot", desc: "Mirror-style warning lights", w: 640, h: 60, x: 640, y: 360, on: false },
-    { id: "minimap", group: "Awareness", title: "Minimap", desc: "Zoomed map that turns with your car", w: 220, h: 220, x: 1680, y: 300, on: false },
-    { id: "flatmap", group: "Awareness", title: "Flat map", desc: "The lap as one line with every car on it", w: 720, h: 56, x: 600, y: 210, on: false },
-    { id: "tyres", group: "Car and strategy", title: "Tyres", desc: "Pressures, temperatures and wear", w: 260, h: 220, x: 24, y: 696, on: true },
-    { id: "weather", group: "Car and strategy", title: "Weather", desc: "Temperatures, rain forecast and grip", w: 280, h: 150, x: 1296, y: 24, on: false },
-    { id: "pit", group: "Car and strategy", title: "Pit strategy", desc: "Pit window and stop planning", w: 280, h: 170, x: 304, y: 880, on: false },
-    { id: "electronics", group: "Car and strategy", title: "Electronics", desc: "TC, ABS, brake bias and engine map", w: 340, h: 72, x: 792, y: 856, on: true },
+    { id: "relative", group: "Core", title: "Relative", desc: "Cars around you on track, with gaps", w: 380, h: 317, x: 1516, y: 739, on: true },
+    { id: "standings", group: "Core", title: "Standings", desc: "Classification with status icons", w: 530, h: 486, x: 24, y: 24, on: true },
+    { id: "delta", group: "Core", title: "Delta", desc: "Live delta to your best lap, per sector too", w: 520, h: 140, x: 700, y: 136, on: true },
+    { id: "inputs", group: "Core", title: "Inputs", desc: "Throttle, brake, steering and gear", w: 420, h: 118, x: 750, y: 938, on: true },
+    { id: "slipangles", group: "Core", title: "Tyre slip angles", desc: "Live FL/FR/RL/RR slip-angle traces", w: 420, h: 128, x: 750, y: 794, on: false },
+    { id: "balance", group: "Core", title: "Handling balance", desc: "Rear versus front tyre slip over time", w: 420, h: 128, x: 750, y: 650, on: false },
+    { id: "fuel", group: "Core", title: "Fuel", desc: "Usage per lap and how much to add", w: 270, h: 242, x: 1626, y: 300, on: true },
+    { id: "timer", group: "Core", title: "Session timer", desc: "Time and laps remaining at a glance", w: 240, h: 108, x: 24, y: 24, on: false },
+    { id: "laplog", group: "Core", title: "Lap log", desc: "Every lap with sectors, delta and fuel", w: 380, h: 312, x: 24, y: 190, on: false },
+    { id: "lapgraph", group: "Core", title: "Lap times graph", desc: "Your laps against the cars around you", w: 420, h: 200, x: 24, y: 856, on: false },
+    { id: "radar", group: "Awareness", title: "Radar", desc: "Cars alongside and close behind", w: 220, h: 220, x: 850, y: 470, on: true },
+    { id: "trackmap", group: "Awareness", title: "Track map", desc: "Everyone's position on the circuit", w: 300, h: 210, x: 1596, y: 24, on: true },
+    { id: "session", group: "Awareness", title: "Session", desc: "Flags, time remaining and position", w: 380, h: 101, x: 770, y: 24, on: true },
+    { id: "clock", group: "Awareness", title: "Clock", desc: "The time on your PC", w: 130, h: 54, x: 1170, y: 24, on: false },
+    { id: "music", group: "Awareness", title: "Music", desc: "What's playing, skip with wheel buttons", w: 320, h: 84, x: 24, y: 972, on: false },
+    { id: "digiflag", group: "Awareness", title: "Digiflag", desc: "Trackside-style LED flag panel", w: 240, h: 150, x: 840, y: 24, on: false },
+    { id: "blindspot", group: "Awareness", title: "Blind spot", desc: "Mirror-style warning lights", w: 640, h: 60, x: 640, y: 400, on: false },
+    { id: "minimap", group: "Awareness", title: "Minimap", desc: "Zoomed map that turns with your car", w: 220, h: 220, x: 1676, y: 24, on: false },
+    { id: "flatmap", group: "Awareness", title: "Flat map", desc: "The lap as one line with every car on it", w: 720, h: 56, x: 600, y: 236, on: false },
+    { id: "tyres", group: "Car and strategy", title: "Tyres", desc: "Pressures, temperatures and wear", w: 270, h: 236, x: 1340, y: 300, on: true },
+    { id: "weather", group: "Car and strategy", title: "Weather", desc: "Temperatures, rain forecast and grip", w: 270, h: 205, x: 1310, y: 24, on: true },
+    { id: "pit", group: "Car and strategy", title: "Pit strategy", desc: "Pit window and stop planning", w: 290, h: 239, x: 24, y: 817, on: true },
+    { id: "electronics", group: "Car and strategy", title: "Electronics", desc: "TC, ABS, brake bias and engine map", w: 360, h: 93, x: 780, y: 817, on: true },
   ];
   const DEFAULT_POS = CATALOG.map((o) => ({ x: o.x, y: o.y }));
   const byId = Object.fromEntries(CATALOG.map((o) => [o.id, o]));
   const icon = (id) => `<svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">${ICONS[id]}</svg>`;
-
-  /* contextual content options */
-  const CONTENT = {
-    relative: { steppers: [["Cars ahead", 4], ["Cars behind", 4]], cols: ["Class position", "Car number", "Driver category", "Last lap", "Gap"] },
-    standings: { steppers: [["Cars per class", 12]], cols: ["Position change", "Car number", "Status icons", "Last lap", "Best lap", "Gap", "Interval", "Pit stops"] },
-    delta: { cols: ["Delta bar", "Predicted lap", "Last lap", "Best lap"], select: ["Compare to", ["Best lap", "Last lap", "Session best"]] },
-    inputs: { cols: ["Trace", "Pedal bars", "Steering", "Gear and speed", "ABS and TC marks"], select: ["Trace length", ["5 seconds", "3 seconds", "8 seconds"]] },
-    fuel: { cols: ["Laps left", "Per lap", "To finish", "To add", "Time to empty"], select: ["Safety margin", ["Half a lap", "One lap", "None"]] },
-    radar: { cols: ["Cars behind", "Distance labels"], select: ["Range", ["20 m", "10 m", "40 m"]] },
-    trackmap: { cols: ["Car numbers", "Pit lane", "Sector markers", "Other classes"] },
-    session: { cols: ["Flags", "Time remaining", "Laps remaining", "Position", "Clock"] },
-    tyres: { cols: ["Pressure", "Temperatures", "Wear", "Brake temperature"], select: ["Temperature view", ["Inner, middle, outer", "Core only"]] },
-    weather: { cols: ["Air temperature", "Track temperature", "Forecast", "Wind"] },
-    pit: { cols: ["Pit window", "Fuel to add", "Position after stop", "Stops done"] },
-    electronics: { cols: ["TC", "TC cut", "ABS", "Brake bias", "Engine map", "Shift lights"] },
-    timer: { cols: ["Session name", "Laps remaining", "Progress bar", "Clock"] },
-    laplog: { steppers: [["Laps shown", 8]], cols: ["Delta to best", "Sectors", "Fuel used", "Current lap"] },
-    lapgraph: { steppers: [["Laps shown", 20]], cols: ["Car ahead", "Car behind", "Personal best marker"] },
-    digiflag: { cols: ["Flash yellow and blue", "Show green after a flag clears", "Caption"] },
-    blindspot: { cols: ["Distance", "Red when alongside"] },
-    minimap: { select: ["Zoom", ["300 m", "150 m", "500 m"]], cols: ["Heading up", "Distance rings", "Other classes"] },
-    flatmap: { cols: ["Sector markers", "Numbers for cars ahead and behind", "Cars in pit lane"] },
-  };
 
   /* ---------- load all overlay files, tolerate missing ones ---------- */
   function loadOverlays() {
@@ -157,20 +142,33 @@
 
   /* ---------- game selector ---------- */
   const GAMES = [
-    ["ACC", "Assetto Corsa Competizione", true],
-    ["iR", "iRacing", false],
-    ["LMU", "Le Mans Ultimate", false],
-    ["EVO", "Assetto Corsa EVO", false],
-    ["rF2", "rFactor 2", false],
+    ["AUTO", "Detect automatically", "auto", true],
+    ["ACC", "Assetto Corsa Competizione", "acc", true],
+    ["EVO", "Assetto Corsa EVO", "evo", true],
+    ["iR", "iRacing", null, false],
+    ["LMU", "Le Mans Ultimate", null, false],
+    ["rF2", "rFactor 2", null, false],
   ];
   const game = $("#game");
-  $("#gameMenu").innerHTML = GAMES.map(
-    ([k, n, on]) =>
-      `<div class="game-opt${on ? "" : " disabled"}" role="option" aria-selected="${on}" aria-disabled="${!on}">
-        <span class="game-logo">${k}</span><span>${n}</span>
-        ${on ? '<svg class="check" viewBox="0 0 14 14"><path d="M3 7.5l2.5 2.5L11 4.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>' : '<span class="soon">Coming soon</span>'}
-      </div>`
-  ).join("");
+  let selectedGame = q.get("game") || "auto";
+  function renderGames() {
+    $("#gameMenu").innerHTML = GAMES.map(
+      ([k, n, source, on]) =>
+        `<div class="game-opt${on ? "" : " disabled"}" role="option" aria-selected="${source === selectedGame}" aria-disabled="${!on}"${on ? ` data-source="${source}"` : ""}>
+          <span class="game-logo">${k}</span><span>${n}</span>
+          ${on && source === selectedGame ? '<svg class="check" viewBox="0 0 14 14"><path d="M3 7.5l2.5 2.5L11 4.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>' : on ? "" : '<span class="soon">Coming soon</span>'}
+        </div>`
+    ).join("");
+  }
+  renderGames();
+  $("#gameMenu").addEventListener("click", (e) => {
+    const option = e.target.closest(".game-opt:not(.disabled)");
+    if (!option) return;
+    selectedGame = option.dataset.source;
+    renderGames();
+    game.classList.remove("open");
+    $("#gameBtn").setAttribute("aria-expanded", "false");
+  });
   $("#gameBtn").addEventListener("click", (e) => {
     e.stopPropagation();
     const open = game.classList.toggle("open");
@@ -183,7 +181,7 @@
   }
 
   /* ---------- overlays page ---------- */
-  let selected = q.get("overlay") || "relative";
+  let selected = q.get("overlay") || "inputs";
   let preview = null;
   const look = { opacity: 100, scale: 100, font: 100 };
 
@@ -239,28 +237,33 @@
   }
 
   function renderContent(id) {
-    const c = CONTENT[id] || { cols: [] };
-    let html = "";
-    (c.steppers || []).forEach(([label, v]) => {
-      html += `<div class="set-row wide"><span class="lbl">${label}</span><span><span class="stepper"><button aria-label="Fewer">−</button><span>${v}</span><button aria-label="More">+</button></span></span></div>`;
-    });
-    if (c.select) {
-      html += `<div class="set-row wide"><span class="lbl">${c.select[0]}</span><span><select class="select" style="width:200px">${c.select[1].map((x) => `<option>${x}</option>`).join("")}</select></span></div>`;
-    }
-    html += `<div class="set-row wide"><span class="lbl">Show</span><span class="checks">${c.cols
-      .map((x) => `<label><input type="checkbox" checked> ${x}</label>`)
-      .join("")}</span></div>`;
+    const options = HUD.overlays[id]?.options || [];
+    const title = $("#optionsTitle");
     const box = $("#contentSettings");
-    box.innerHTML = html;
-    $$(".stepper", box).forEach((s) => {
-      const span = $("span", s);
-      s.addEventListener("click", (e) => {
-        const b = e.target.closest("button");
-        if (!b) return;
-        const v = +span.textContent + (b.getAttribute("aria-label") === "More" ? 1 : -1);
-        span.textContent = Math.max(1, Math.min(30, v));
+    const hint = $("#optionHint");
+    title.hidden = box.hidden = options.length === 0;
+    hint.hidden = options.length === 0;
+    box.innerHTML = options.map((option) => {
+      const hint = option.hint ? `<small>${option.hint}</small>` : "";
+      if (option.type === "choice") {
+        const choices = option.choices.map(([value, text]) => `<button class="btn small${value === option.default ? " selected" : ""}">${text}</button>`).join("");
+        return `<div class="set-row"><span class="lbl">${option.label}${hint}</span><span class="option-choices">${choices}</span></div>`;
+      }
+      if (option.type === "color") {
+        return `<div class="set-row"><span class="lbl">${option.label}</span><label class="option-color"><input type="color" value="${option.default}" /><span class="num">${option.default}</span></label></div>`;
+      }
+      return `<div class="set-row"><span class="lbl">${option.label}${hint}</span><input type="range" min="${option.min}" max="${option.max}" step="${option.step}" data-unit="${option.unit || ""}" value="${option.default}" /><span class="val">${option.default}${option.unit || ""}</span></div>`;
+    }).join("");
+    $$('input[type="range"]', box).forEach((range) => {
+      rangeFill(range);
+      range.addEventListener("input", () => {
+        rangeFill(range);
+        range.nextElementSibling.textContent = range.value + range.dataset.unit;
       });
     });
+    $$('input[type="color"]', box).forEach((color) => color.addEventListener("input", () => {
+      color.nextElementSibling.textContent = color.value;
+    }));
   }
 
   /* font size: scale the --fs-* tokens on the preview root */
@@ -524,14 +527,27 @@
 
   /* ---------- profiles page ---------- */
   const PROFILES = [
-    ["Race", "8 overlays", ["standings", "relative", "delta", "inputs", "fuel", "radar", "session", "tyres"]],
-    ["Endurance", "10 overlays", ["standings", "relative", "delta", "fuel", "radar", "session", "tyres", "weather", "pit", "trackmap"]],
-    ["Qualifying", "4 overlays", ["delta", "inputs", "session", "trackmap"]],
+    ["My overlays", "1 overlay", ["inputs"]],
+    ["Race", "12 overlays", ["standings", "relative", "delta", "inputs", "fuel", "radar", "trackmap", "session", "weather", "tyres", "pit", "electronics"]],
+    ["Endurance", "10 overlays", ["standings", "relative", "delta", "fuel", "radar", "trackmap", "session", "weather", "tyres", "pit"]],
+    ["Qualifying", "5 overlays", ["delta", "inputs", "session", "trackmap", "laplog"]],
+    ["Practice", "11 overlays", ["timer", "laplog", "lapgraph", "digiflag", "flatmap", "blindspot", "delta", "inputs", "minimap", "fuel", "relative"]],
   ];
-  let profilesBuilt = false;
-  pageInit.profiles = () => {
-    if (profilesBuilt) return;
-    profilesBuilt = true;
+  const initialProfile = PROFILES.find(([name]) => name === $("#profileSel").value);
+  if (initialProfile) {
+    const enabled = new Set(initialProfile[2]);
+    CATALOG.forEach((overlay) => { overlay.on = enabled.has(overlay.id); });
+  }
+  $("#profileSel").addEventListener("change", (e) => {
+    const profile = PROFILES.find(([name]) => name === e.target.value);
+    if (!profile) return;
+    const enabled = new Set(profile[2]);
+    CATALOG.forEach((overlay) => { overlay.on = enabled.has(overlay.id); });
+    renderList();
+    buildLayout();
+    if ($(".page.active")?.dataset.page === "profiles") buildProfiles();
+  });
+  function buildProfiles() {
     const cur = $("#profileSel").value;
     $("#profGrid").innerHTML = PROFILES.map(
       ([n, meta, ids]) => `<div class="card prof${n === cur ? " active" : ""}">
@@ -543,10 +559,55 @@
           })
           .join("")}</div>
         <div class="meta">${meta}</div>
-        <div class="actions">${n === cur ? "" : '<button class="btn">Use</button>'}<button class="btn">Duplicate</button><button class="btn">Export</button></div>
+        <div class="actions">${n === cur ? "" : '<button class="btn" data-act="use">Use</button>'}<button class="btn" data-act="rename">Rename</button><button class="btn" data-act="duplicate">Duplicate</button>${PROFILES.length > 1 ? '<button class="btn danger" data-act="delete">Delete</button>' : ""}</div>
       </div>`
     ).join("");
-  };
+  }
+  pageInit.profiles = buildProfiles;
+  $("#profGrid").addEventListener("click", (e) => {
+    const button = e.target.closest("button[data-act]");
+    if (!button) return;
+    const card = button.closest(".prof");
+    const name = card.querySelector(".nm").textContent;
+    const profile = PROFILES.find(([label]) => label === name);
+    if (!profile) return;
+    if (button.dataset.act === "use") {
+      $("#profileSel").value = name;
+      $("#profileSel").dispatchEvent(new Event("change"));
+    } else if (button.dataset.act === "duplicate") {
+      const copyName = name + " copy";
+      if (!PROFILES.some(([label]) => label === copyName)) {
+        PROFILES.splice(PROFILES.indexOf(profile) + 1, 0, [copyName, profile[1], profile[2].slice()]);
+        $("#profileSel").append(new Option(copyName, copyName));
+        buildProfiles();
+      }
+    } else if (button.dataset.act === "rename") {
+      const renamed = prompt("Profile name", name)?.trim();
+      if (renamed && !PROFILES.some(([label]) => label === renamed)) {
+        profile[0] = renamed;
+        const option = Array.from($("#profileSel").options).find((item) => item.value === name);
+        if (option) { option.value = option.textContent = renamed; }
+        if ($("#profileSel").value === name) $("#profileSel").value = renamed;
+        buildProfiles();
+      }
+    } else if (button.dataset.act === "delete" && PROFILES.length > 1) {
+      PROFILES.splice(PROFILES.indexOf(profile), 1);
+      $("#profileSel option[value=" + CSS.escape(name) + "]")?.remove();
+      if ($("#profileSel").value === name) $("#profileSel").value = PROFILES[0][0];
+      $("#profileSel").dispatchEvent(new Event("change"));
+      buildProfiles();
+    }
+  });
+  $("#newProfile").addEventListener("click", () => {
+    let name = "New profile", number = 2;
+    while (PROFILES.some(([label]) => label === name)) name = "New profile " + number++;
+    const current = PROFILES.find(([label]) => label === $("#profileSel").value) || PROFILES[0];
+    PROFILES.push([name, current[1], current[2].slice()]);
+    $("#profileSel").append(new Option(name, name));
+    $("#profileSel").value = name;
+    $("#profileSel").dispatchEvent(new Event("change"));
+    buildProfiles();
+  });
 
   /* ---------- fit the window into small viewports ---------- */
   function fitWindow() {

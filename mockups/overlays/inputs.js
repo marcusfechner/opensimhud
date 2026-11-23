@@ -4,6 +4,13 @@ HUD.register("inputs", {
   group: "core",
   w: 420,
   hz: 60,
+  options: [
+    { key: "seconds", label: "Trace length", type: "range", min: 2, max: 20, step: 1, default: 6, unit: " s" },
+    { key: "throttle", label: "Throttle", type: "color", default: "#3ddc84" },
+    { key: "brake", label: "Brake", type: "color", default: "#ff5a5f" },
+    { key: "clutch", label: "Clutch", type: "color", default: "#4c9dff" },
+    { key: "steer", label: "Steering", type: "color", default: "#e9edf2" },
+  ],
   mount(root) {
     const { h } = HUD;
     const CW = 250, CH = 88, LEN = 360; // ~6 s at 60 Hz

@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "npm run check:mockups && tsc && vite build",
+    "check:mockups": "node ../scripts/check-mockup-parity.cjs",
     "typecheck": "tsc --noEmit",
     "preview": "vite preview",
     "tauri": "tauri",

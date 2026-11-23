@@ -53,9 +53,11 @@
       <div class="side-foot">
         <label for="profileSel">Profile</label>
         <select class="select" id="profileSel">
+          <option>My overlays</option>
           <option>Race</option>
           <option>Endurance</option>
           <option>Qualifying</option>
+          <option>Practice</option>
         </select>
         <div class="hint">Show or hide all overlays<div class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>H</kbd></div></div>
       </div>
@@ -86,17 +88,12 @@
             <div class="section-title">Appearance</div>
             <div class="settings">
               <div class="set-row"><span class="lbl">Opacity</span><input type="range" id="sOpacity" min="30" max="100" value="100"><span class="val" id="vOpacity"></span></div>
-              <div class="set-row"><span class="lbl">Scale</span><input type="range" id="sScale" min="60" max="160" value="100" step="5"><span class="val" id="vScale"></span></div>
-              <div class="set-row"><span class="lbl">Font size</span><input type="range" id="sFont" min="80" max="140" value="100" step="5"><span class="val" id="vFont"></span></div>
+              <div class="set-row"><span class="lbl">Size</span><input type="range" id="sScale" min="60" max="200" value="100" step="5"><span class="val" id="vScale"></span></div>
+              <div class="set-row"><span class="lbl">Text size</span><input type="range" id="sFont" min="80" max="140" value="100" step="5"><span class="val" id="vFont"></span></div>
             </div>
-            <div class="section-title">Content</div>
+            <div class="section-title" id="optionsTitle" hidden>Options</div>
             <div class="settings" id="contentSettings"></div>
-            <div class="section-title">Behavior</div>
-            <div class="settings">
-              <div class="set-row sw"><span class="lbl">Show only when driving<small>Hidden in menus, replays and the garage</small></span><button class="switch" role="switch" aria-checked="true"></button></div>
-              <div class="set-row sw"><span class="lbl">Lock position<small>Clicks pass through to the game</small></span><button class="switch" role="switch" aria-checked="true"></button></div>
-              <div class="set-row sw"><span class="lbl">Show in replays</span><button class="switch" role="switch" aria-checked="false"></button></div>
-            </div>
+            <p class="hint option-hint" id="optionHint">Options available for this overlay.</p>
           </div>
         </div>
       </section>
@@ -179,18 +176,17 @@
           <h1>Profiles</h1>
           <span class="sub">A profile stores which overlays are on and their layout</span>
           <span class="spacer"></span>
-          <button class="btn">Import</button>
-          <button class="btn primary">New profile</button>
+          <button class="btn primary" id="newProfile">New profile</button>
         </div>
         <div class="page-body">
           <div class="prof-grid" id="profGrid"></div>
           <div class="auto">
             <div class="section-title" style="margin-bottom:10px">Switch automatically</div>
             <div class="settings">
-              <div class="set-row"><span class="lbl">Practice</span><select class="select"><option>Qualifying</option><option>Race</option><option>Endurance</option><option>Keep current</option></select></div>
-              <div class="set-row"><span class="lbl">Qualifying</span><select class="select"><option>Qualifying</option><option>Race</option><option>Endurance</option><option>Keep current</option></select></div>
-              <div class="set-row"><span class="lbl">Race shorter than 90 min</span><select class="select"><option>Race</option><option>Qualifying</option><option>Endurance</option><option>Keep current</option></select></div>
-              <div class="set-row"><span class="lbl">Race of 90 min or longer</span><select class="select"><option>Endurance</option><option>Race</option><option>Qualifying</option><option>Keep current</option></select></div>
+              <div class="set-row"><span class="lbl">Practice</span><select class="select"><option selected>Keep current</option><option>My overlays</option><option>Race</option><option>Endurance</option><option>Qualifying</option><option>Practice</option></select></div>
+              <div class="set-row"><span class="lbl">Qualifying</span><select class="select"><option selected>Keep current</option><option>My overlays</option><option>Race</option><option>Endurance</option><option>Qualifying</option><option>Practice</option></select></div>
+              <div class="set-row"><span class="lbl">Race shorter than 90 min</span><select class="select"><option selected>Keep current</option><option>My overlays</option><option>Race</option><option>Endurance</option><option>Qualifying</option><option>Practice</option></select></div>
+              <div class="set-row"><span class="lbl">Race of 90 min or longer</span><select class="select"><option selected>Keep current</option><option>My overlays</option><option>Race</option><option>Endurance</option><option>Qualifying</option><option>Practice</option></select></div>
             </div>
           </div>
         </div>
@@ -204,37 +200,42 @@
         <div class="page-body">
           <div class="settings-cols">
             <div class="group">
-              <div class="section-title" style="margin-bottom:0">General</div>
+              <div class="section-title">Game data</div>
               <div class="settings">
-                <div class="set-row"><span class="lbl">Start with Windows</span><button class="switch" role="switch" aria-checked="true"></button></div>
-                <div class="set-row"><span class="lbl">Start minimized to tray</span><button class="switch" role="switch" aria-checked="true"></button></div>
-                <div class="set-row"><span class="lbl">Update channel</span><select class="select"><option>Stable</option><option>Beta</option></select></div>
-                <div class="set-row"><span class="lbl">Language</span><select class="select"><option>English</option><option>Deutsch</option><option>Español</option><option>Italiano</option></select></div>
+                <div class="set-row"><span class="lbl">Demo mode<small>Show the sample race instead of a connected game</small></span><button class="switch" role="switch" aria-checked="false"></button></div>
               </div>
-              <div class="section-title" style="margin:6px 0 0">Units</div>
+              <div class="section-title">Assetto Corsa Competizione</div>
+              <div class="card acc">
+                <div class="row"><span class="warn">●</span><span>Broadcasting is off, so only your car shows. Turn it on, then restart ACC.</span></div>
+                <button class="btn primary">Turn on broadcasting</button>
+                <div class="path">…/Documents/Assetto Corsa Competizione/Config/broadcasting.json</div>
+              </div>
+              <div class="section-title">Music</div>
               <div class="settings">
-                <div class="set-row"><span class="lbl">Speed</span><span class="seg"><button aria-pressed="true">km/h</button><button aria-pressed="false">mph</button></span></div>
-                <div class="set-row"><span class="lbl">Temperature</span><span class="seg"><button aria-pressed="true">°C</button><button aria-pressed="false">°F</button></span></div>
-                <div class="set-row"><span class="lbl">Tyre pressure</span><span class="seg"><button aria-pressed="true">psi</button><button aria-pressed="false">bar</button></span></div>
-                <div class="set-row"><span class="lbl">Fuel</span><span class="seg"><button aria-pressed="true">Liters</button><button aria-pressed="false">Gallons</button></span></div>
+                <div class="set-row music-now"><span class="lbl">Now playing<small>Spotify or any player Windows shows in its media controls</small></span><span class="trunc-line dim">Nothing playing</span><span class="music-ctl"><button class="btn small" aria-label="Play or pause">⏯</button><button class="btn small" aria-label="Previous track">⏮</button><button class="btn small" aria-label="Next track">⏭</button></span></div>
+                <div class="set-row music-bind"><span class="lbl">Play / pause</span><span class="dim">Not assigned</span><button class="btn small primary">Assign</button></div>
+                <div class="set-row music-bind"><span class="lbl">Next track</span><span class="dim">Not assigned</span><button class="btn small primary">Assign</button></div>
+                <div class="set-row music-bind"><span class="lbl">Previous track</span><span class="dim">Not assigned</span><button class="btn small primary">Assign</button></div>
               </div>
+              <p class="hint">Wheel buttons work while you drive; choose buttons the game does not use.</p>
             </div>
             <div class="group">
-              <div class="section-title" style="margin-bottom:0">Performance</div>
+              <div class="section-title">Hotkeys</div>
               <div class="settings">
-                <div class="set-row"><span class="lbl">Overlay frame rate<small>Lower values free up GPU time for the game</small></span><select class="select"><option>60 fps</option><option>30 fps</option><option>90 fps</option><option>120 fps</option><option>Match display</option></select></div>
-                <div class="set-row"><span class="lbl">Telemetry rate<small>How often game data is read</small></span><select class="select"><option>60 Hz</option><option>120 Hz</option><option>333 Hz</option></select></div>
-                <div class="set-row"><span class="lbl">Hardware acceleration</span><button class="switch" role="switch" aria-checked="true"></button></div>
-                <div class="set-row"><span class="lbl">Hide overlays when the game isn't focused</span><button class="switch" role="switch" aria-checked="false"></button></div>
+                <div class="set-row"><span class="lbl">Show or hide all overlays</span><span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>H</kbd></span></div>
+                <div class="set-row"><span class="lbl">Edit the layout in game</span><span class="keys"><kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>L</kbd></span></div>
+                <div class="set-row"><span class="lbl">Finish editing</span><span class="keys"><kbd>Esc</kbd></span></div>
               </div>
-              <div class="section-title" style="margin:6px 0 0">About</div>
+              <div class="section-title">About</div>
               <div class="card about">
                 <svg class="mark" viewBox="0 0 16 16" aria-hidden="true"><rect x="1" y="1" width="14" height="14" rx="4" fill="var(--accent)"/><path d="M4.5 10.5h7M4.5 7.5h4.5M4.5 4.5h7" stroke="var(--accent-text)" stroke-width="1.6" stroke-linecap="round"/></svg>
                 <div>
-                  <div style="font-weight:600">OpenSimHUD 0.1.0 preview</div>
-                  <div class="v">Open source under the GPL-3.0 license. <a href="#">Source code</a>&ensp;<a href="#">Report an issue</a></div>
+                  <div style="font-weight:600">OpenSimHUD <span>preview</span></div>
+                  <div class="v">Open source under the GPL-3.0 license.<br>github.com/marcusfechner/opensimhud</div>
                 </div>
               </div>
+              <div class="section-title">Updates</div>
+              <div class="card update"><span>You have the latest version.</span><button class="btn">Check again</button></div>
             </div>
           </div>
         </div>

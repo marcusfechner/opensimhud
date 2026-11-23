@@ -128,11 +128,14 @@
 (function () {
   /* Every overlay, in gallery order, with its group. */
   const OVERLAYS = [
-    ["standings", "Core"], ["relative", "Core"], ["delta", "Core"], ["inputs", "Core"], ["fuel", "Core"],
-    ["timer", "Core"], ["laplog", "Core"], ["lapgraph", "Core"],
-    ["radar", "Awareness"], ["blindspot", "Awareness"], ["trackmap", "Awareness"],
-    ["minimap", "Awareness"], ["flatmap", "Awareness"], ["session", "Awareness"], ["digiflag", "Awareness"],
-    ["weather", "Car & strategy"], ["tyres", "Car & strategy"], ["pit", "Car & strategy"], ["electronics", "Car & strategy"],
+    ["relative", "Core"], ["standings", "Core"], ["delta", "Core"], ["inputs", "Core"],
+    ["slipangles", "Core"], ["balance", "Core"], ["fuel", "Core"], ["timer", "Core"],
+    ["laplog", "Core"], ["lapgraph", "Core"],
+    ["radar", "Awareness"], ["trackmap", "Awareness"], ["session", "Awareness"], ["clock", "Awareness"],
+    ["music", "Awareness"], ["digiflag", "Awareness"], ["blindspot", "Awareness"],
+    ["minimap", "Awareness"], ["flatmap", "Awareness"],
+    ["tyres", "Car and strategy"], ["weather", "Car and strategy"],
+    ["pit", "Car and strategy"], ["electronics", "Car and strategy"],
   ].map(([id, group]) => ({ id, group }));
 
   /* In-game placement on a 1920×1080 screen, per preset. Overlays not listed are hidden. */
@@ -146,15 +149,19 @@
       radar:       { left: 850, top: 470 },
       trackmap:    { right: 24, top: 24 },
       session:     { left: 770, top: 24 },
+      clock:       { left: 1170, top: 24 },
       weather:     { right: 340, top: 24 },
       tyres:       { right: 310, top: 300 },
       pit:         { left: 24, bottom: 24 },
       electronics: { left: 780, bottom: 170 },
+      music:       { left: 1176, bottom: 24 },
     },
     practice: {
       timer:       { left: 24, top: 24 },
       laplog:      { left: 24, top: 190 },
       lapgraph:    { left: 24, bottom: 24 },
+      slipangles:  { left: 24, top: 530 },
+      balance:     { left: 24, top: 675 },
       digiflag:    { left: 840, top: 24 },
       flatmap:     { left: 600, top: 236 },
       blindspot:   { left: 640, top: 400 },

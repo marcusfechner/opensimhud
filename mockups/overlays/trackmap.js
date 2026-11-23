@@ -5,6 +5,7 @@ HUD.register("trackmap", {
   w: 300,
   h: 210,
   hz: 20,
+  options: [{ key: "frameless", label: "Frameless", type: "choice", default: "off", choices: [["off", "Off"], ["on", "On"]], hint: "Remove the background and frame" }],
   mount(root, state) {
     const { h } = HUD;
     const W = 300, H = 210, PAD = 20;

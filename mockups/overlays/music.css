@@ -1,0 +1,33 @@
+.mu-panel { display: flex; align-items: center; gap: 12px; padding: 10px var(--pad); }
+.mu-cover {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: var(--radius-sm);
+  background:
+    radial-gradient(circle at 72% 28%, rgba(255,255,255,.7) 0 5%, transparent 6%),
+    linear-gradient(135deg, #1f8c7b, #173c56 52%, #d18e54);
+  position: relative;
+  overflow: hidden;
+}
+.mu-cover::after {
+  content: "";
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  right: -14px;
+  bottom: -17px;
+  border: 1px solid rgba(255,255,255,.55);
+  border-radius: 50%;
+  box-shadow: 0 0 0 4px rgba(255,255,255,.12), 0 0 0 8px rgba(255,255,255,.1);
+}
+.mu-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.mu-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.mu-title, .mu-artist { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mu-title { flex: 1; min-width: 0; font-size: var(--fs-md); font-weight: 700; }
+.mu-artist { font-size: var(--fs-sm); color: var(--text-dim); }
+.mu-state { flex: none; width: 10px; height: 10px; background: var(--accent); clip-path: polygon(10% 0, 100% 50%, 10% 100%); }
+.mu-prog { display: flex; flex-direction: column; gap: 3px; margin-top: 4px; }
+.mu-bar { height: 4px; }
+.mu-bar > i { background: var(--accent-grad); }
+.mu-times { display: flex; justify-content: space-between; font-size: var(--fs-xs); color: var(--text-faint); }

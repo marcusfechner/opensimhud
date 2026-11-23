@@ -6,6 +6,7 @@ HUD.register("minimap", {
   w: 220,
   h: 220,
   hz: 30,
+  options: [{ key: "frameless", label: "Frameless", type: "choice", default: "off", choices: [["off", "Off"], ["on", "On"]], hint: "Remove the background and frame" }],
   mount(root, state) {
     const { h } = HUD;
     const W = 220, H = 220;

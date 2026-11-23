@@ -6,6 +6,7 @@ HUD.register("flatmap", {
   w: 720,
   h: 56,
   hz: 10,
+  options: [{ key: "frameless", label: "Frameless", type: "choice", default: "off", choices: [["off", "Off"], ["on", "On"]], hint: "Remove the background and frame" }],
   mount(root, state) {
     const { h } = HUD;
     const X0 = 22, X1 = 698, SPAN = X1 - X0;

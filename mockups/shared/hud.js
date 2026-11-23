@@ -90,7 +90,8 @@
     el.classList.add("hud", "ov-" + id);
     el.style.width = def.w + "px";
     if (def.h) el.style.height = def.h + "px";
-    const inst = def.mount(el, HUD.state) || {};
+    const options = Object.fromEntries((def.options || []).map((option) => [option.key, option.default]));
+    const inst = def.mount(el, HUD.state, { options, w: def.w, h: def.h || null }) || {};
     if (inst.update) {
       inst.update(HUD.state, 0);
       inst._unsub = HUD.subscribe(inst.update, def.hz || 10);

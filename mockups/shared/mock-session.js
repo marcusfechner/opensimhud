@@ -6,7 +6,7 @@
      session: { type, name, track, duration, elapsed, timeRemaining, lapsRemaining,
                 flag, yellowSector, pitWindow:{open,close}, timeOfDay, best:{GT3:{time,car},…} },
      weather: { air, track, rainNow, rain10, rain30, wetness, grip, windSpeed, windDir, clouds },
-     player:  { car, speed, gear, rpm, maxRpm, shiftRpm, throttle, brake, clutch, steer, absActive, tcActive,
+     player:  { car, speed, gear, rpm, maxRpm, shiftRpm, throttle, brake, clutch, steer, slipAnglesDeg, slipBalanceDeg, absActive, tcActive,
                 tc, tc2, abs, bb, map, fuel:{liters,capacity,perLap,lapsLeft,toFinish,toAdd,lastLapUse},
                 tyres:[{name,pressure,core,i,m,o,wear,brake}×4], lap:{current,last,best,delta,deltaLast,predicted,
                 sector,sectors:[…],bestSectors:[…],valid}, stintLaps, pitStops,
@@ -295,6 +295,7 @@
       player: {
         car: player, speed: 0, gear: 3, rpm: 0, maxRpm: 8000, shiftRpm: 7600,
         throttle: 0, brake: 0, clutch: 0, steer: 0, absActive: false, tcActive: false,
+        slipAnglesDeg: new Float32Array(4), slipBalanceDeg: 0,
         tc: 3, tc2: 2, abs: 3, bb: 56.2, map: 1, changed: "", changedAt: -10,
         fuel: { liters: 47.3, capacity: 120, perLap: 2.94, lapsLeft: 0, toFinish: 0, toAdd: 0, lastLapUse: 2.94, lapStartFuel: 47.3, history: [2.96, 2.93, 2.95, 2.92, 2.94] },
         tyres: ["FL", "FR", "RL", "RR"].map((name, k) => ({
@@ -496,6 +497,15 @@
       p.steer = clamp(lerp(pr.steer[i], pr.steer[j], t) + 0.015 * Math.sin(state.t * 5.3), -1, 1);
       p.clutch = 0;
       p.speed = c.speed * 3.6;
+      const cornering = Math.min(5.5, Math.abs(p.steer) * 5.2);
+      const direction = p.steer < 0 ? -1 : 1;
+      const frontSlip = 0.7 + cornering + p.brake * 0.9;
+      const rearSlip = 0.55 + cornering * 0.78 + p.throttle * 0.8;
+      p.slipAnglesDeg[0] = direction * (frontSlip + 0.25);
+      p.slipAnglesDeg[1] = direction * (frontSlip - 0.15);
+      p.slipAnglesDeg[2] = -direction * (rearSlip + 0.2);
+      p.slipAnglesDeg[3] = -direction * (rearSlip - 0.1);
+      p.slipBalanceDeg = rearSlip - frontSlip;
       const tops = [0, 105, 142, 178, 212, 246, 276];
       let g = 1;
       while (g < 6 && p.speed > tops[g] * 0.96) g++;

@@ -8,11 +8,13 @@
 .ses-line { display: flex; align-items: baseline; gap: var(--gap); white-space: nowrap; }
 .ses-time, .ses-place { display: flex; flex-direction: column; gap: 3px; }
 .ses-place { align-items: flex-end; }
+.ses-panel.no-class .ses-place > .ses-line:not(.big) { display: none; }
 
 .ses-name { font-size: var(--fs-sm); font-weight: 700; color: var(--accent); }
 .ses-track { font-size: var(--fs-sm); color: var(--text-dim); }
 .ses-left { font-size: var(--fs-xl); line-height: 1; }
-.ses-laps { font-size: var(--fs-xs); color: var(--text-dim); font-weight: 500; }
+.ses-current-lap, .ses-laps { font-size: var(--fs-xs); color: var(--text-dim); font-weight: 500; }
+.ses-line:has(.ses-current-lap:empty) { display: none; }
 .ses-pos { font-size: var(--fs-xl); line-height: 1; }
 .ses-of { font-size: var(--fs-md); color: var(--text-dim); font-weight: 500; }
 .ses-clspos { font-size: var(--fs-sm); color: var(--text-dim); }
@@ -77,3 +79,10 @@
 .ses-foot { height: 34px; padding: 0 6px 6px; }
 .ses-flag { border-radius: var(--radius-sm); }
 .ses-panel[data-flag="green"] .ses-flag { background: rgba(255, 255, 255, 0.04); }
+
+.ses-panel[data-flag="none"] .ses-flag { background: rgba(255, 255, 255, 0.04); }
+.ses-panel[data-flag="none"] .flag-swatch { background: var(--text-faint); opacity: 1; }
+.ses-panel[data-flag="none"] .ses-tod { color: var(--text-faint); }
+.ses-panel[data-flag="black"] .ses-flag { --flag-ink: #fff; background: #111; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35); }
+.ses-panel[data-flag="blackwhite"] .ses-flag { --flag-ink: #111; background: linear-gradient(135deg, #1a1a1a 0 42%, var(--flag-white) 42%); }
+.ses-panel[data-flag="blackwhite"] .flag-text { margin-left: auto; }
