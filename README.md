@@ -22,21 +22,19 @@
 <p align="center"><sub>The built-in demo race with the Race and Practice profiles. In game, the same overlays sit on top of your sim.</sub></p>
 
 > [!NOTE]
-> OpenSimHUD is an early preview. Assetto Corsa Competizione works and has been checked against recorded sessions; EVO has player inputs, timing, and spatial overlays after the circuit is learned. There is no release yet.
+> OpenSimHUD is an early preview. Assetto Corsa Competizione is supported; Assetto Corsa EVO remains a preview integration because it provides less opponent and race data.
 
 ## Supported games
 
-| Game | Status | How it reads the game |
+| Game | Status | Data source and support |
 |---|---|---|
-| Assetto Corsa Competizione | Supported | Shared memory for your car, the Broadcasting API for everyone else. The app turns the Broadcasting API on for you. |
+| Assetto Corsa Competizione | Supported | Shared memory for your car and the Broadcasting API for other cars and session data. OpenSimHUD can enable the API. Player, race, timing and spatial overlays are supported, within ACC's data limits. |
 | iRacing | Planned | |
 | Le Mans Ultimate | Planned | |
-| Assetto Corsa EVO | Preview | Shared memory; player inputs, lap timing, fuel, tyres, electronics and session data; spatial overlays use unlabeled opponents after a lap |
+| Assetto Corsa EVO | Preview | Shared memory for player and session data, plus opponent positions. The adapter is verified against game version 0.9.1; player, timing, car and spatial overlays are available, with limitations described below. |
 | rFactor 2 | Planned | |
 
-Each game is an adapter that fills one shared data model. Overlays hide or adapt to unavailable data; ACC, for example, only reports a tyre's core temperature, not inner, middle and outer.
-
-EVO support is a preview tested against version 0.9.1. Inputs, Clock, Music, Delta, Lap log, Fuel, Tyres, Electronics, Session, Session Timer, and Track map are available. EVO's shared memory does not provide a sector index, so Delta, Lap log, and map markers start with three equal-distance sectors; Touristenfahrten uses one sector. When live EVO is selected, OpenSimHUD reads the game's local log and can learn divisions with 1–10 sectors from at least three clean solo laps after a matching track outline is available. Confirmed boundaries are saved per track configuration and used from the next session; they do not change during the session that taught them. The Track map, Minimap, Radar, Blind spot, and Flat map need a learned track outline; on a new circuit, OpenSimHUD learns it after a completed lap. These overlays show anonymous opponent positions, since EVO does not provide verified identities. EVO also does not provide opponent lap times or tyre wear, so Relative and Standings remain unavailable. Choose ACC, EVO or automatic detection in the game menu. Automatic detection keeps the connected game until it disconnects and prefers ACC if both are available. `OPENSIMHUD_SOURCE=evo` selects EVO explicitly for development.
+Both games feed the same data model, and overlays adapt when a game does not provide a field. ACC reports one core temperature per tyre and no tyre wear. EVO has no opponent identities or lap histories, tyre wear, weather, pit-planning data, or detailed local flags, so Standings, Relative, Lap times graph, Weather, Pit strategy and Digiflag are unavailable; the tyre-wear display is hidden. On a new EVO circuit, spatial overlays need one completed lap to learn the layout. Delta, Lap log and map markers use estimated sector splits until boundaries are learned from EVO logs for later sessions. Choose ACC, EVO or automatic detection in the game menu; automatic detection prefers ACC if both games are connected.
 
 ## Overlays
 
