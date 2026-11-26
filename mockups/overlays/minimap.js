@@ -27,15 +27,17 @@ HUD.register("minimap", {
     for (let i = 1; i < n; i++) road.lineTo(track.x[i], track.y[i]);
     road.closePath();
     function crossLine(pct, half) {
-      const i = Math.floor(pct * n) % n, hd = track.heading[i];
+      const f = pct * n, base = Math.floor(f), i = base % n, j = (i + 1) % n, t = f - base, hd = track.heading[i];
+      const x = track.x[i] + (track.x[j] - track.x[i]) * t, y = track.y[i] + (track.y[j] - track.y[i]) * t;
       const nx = -Math.sin(hd), ny = Math.cos(hd);
       const p = new Path2D();
-      p.moveTo(track.x[i] - nx * half, track.y[i] - ny * half);
-      p.lineTo(track.x[i] + nx * half, track.y[i] + ny * half);
+      p.moveTo(x - nx * half, y - ny * half);
+      p.lineTo(x + nx * half, y + ny * half);
       return p;
     }
-    const startLine = crossLine(0, 8);
-    const sectorLines = track.sectors.slice(1).map((pct) => crossLine(pct, 7));
+    const sectors = track.geometrySectorStarts ?? track.sectors;
+    const startLine = sectors.length ? crossLine(sectors[0], 8) : null;
+    const sectorLines = sectors.slice(1).map((pct) => crossLine(pct, 7));
 
     let col = {};
     function readColors() {
@@ -100,7 +102,7 @@ HUD.register("minimap", {
       for (const p of sectorLines) ctx.stroke(p);
       ctx.strokeStyle = col.text;
       ctx.lineWidth = 3;
-      ctx.stroke(startLine);
+      if (startLine) ctx.stroke(startLine);
       ctx.restore();
 
       // cars in screen space (constant size regardless of zoom)

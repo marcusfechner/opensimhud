@@ -19,29 +19,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const FALLBACK_SECTORS: [f64; 3] = [0.0, 1.0 / 3.0, 2.0 / 3.0];
 
-#[cfg(test)]
-const SCHEMA_VERSION: u32 = 2;
 const MIN_CONFIRM_LAPS: usize = 3;
 const MAX_OBSERVATIONS: usize = 64;
-const MAX_QUARANTINED: usize = 8;
-const MAX_TELEMETRY_LAPS: usize = 8;
 const MAX_PENDING_LOG_LAPS: usize = 8;
-const MAX_LAP_SAMPLES: usize = 24_000;
-const MAX_LAP_HISTORY: Duration = Duration::from_secs(40 * 60);
-const SAMPLE_GAP_MAX: f64 = 0.25;
 const MATCH_TOLERANCE_MS: u32 = 500;
 const MAX_CONFIRMED_DEVIATION: f64 = 0.005;
 const MAX_PROMOTION_MAD: f64 = 0.002;
 const MIN_SECTOR_WIDTH: f64 = 0.002;
-const MAX_PROJECTION_DISTANCE_M: f64 = 30.0;
-const MAX_FINISH_POSITION_GAP_M: f64 = 60.0;
-const MAX_FINISH_PROGRESS_GAP: f64 = 0.05;
-const MAX_SPEED_MPS: f32 = 120.0;
 const CHANNEL_CAPACITY: usize = 64;
-#[cfg(test)]
-const MAX_SIDECAR_BYTES: u64 = 64 * 1024;
-#[cfg(test)]
-const MAX_LAYOUT_BYTES: u64 = 512 * 1024;
 const MAX_DIAGNOSTIC_BYTES: u64 = 128 * 1024;
 const MAX_LEARNED_BYTES: u64 = 2 * 1024 * 1024;
 const LEARNED_SCHEMA_VERSION: u32 = 3;
@@ -120,7 +105,7 @@ fn stable_hash(bytes: &[u8]) -> u64 {
 #[derive(Debug, Clone)]
 pub(super) struct TelemetrySample {
     pub epoch: u64,
-    pub reference_revision: u32,
+    pub native_npos: f64,
     pub closed: bool,
     pub seconds: f64,
     pub lap_counter: u32,
@@ -132,8 +117,6 @@ pub(super) struct TelemetrySample {
     pub speed_mps: f32,
     pub track_length_m: f32,
     pub position: Option<(f32, f32)>,
-    pub projected_pct: Option<f64>,
-    pub projection_distance_m: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,9 +131,19 @@ pub(super) struct SessionRequest {
 pub(super) enum WorkerResult {
     SessionLoaded {
         epoch: u64,
-        sectors: Option<Vec<f64>>,
         outline: Option<(Track, bool)>,
+        native_to_outline: Option<NativeToOutlineMap>,
     },
+    NativeModel {
+        epoch: u64,
+        model: NativeSectorModel,
+    },
+    MappingUpdated {
+        epoch: u64,
+        revision: u32,
+        map: NativeToOutlineMap,
+    },
+    OfficialLap(crate::input::OfficialLapResult),
     OpenBootstrap {
         epoch: u64,
         source_revision: u32,
@@ -331,36 +324,16 @@ impl Drop for EvoLearningWorker {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Status {
-    Provisional,
-    Confirmed,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Observation {
-    boundaries: Vec<f64>,
-    anchors: Vec<BoundaryAnchor>,
-    reference_revision: u32,
-    fingerprint: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct BoundaryAnchor {
-    x_m: f32,
-    y_m: f32,
+fn project_directed_on_outline(
+    x: f32,
+    y: f32,
     dir_x: f32,
     dir_y: f32,
-    pct_on_revision: f64,
-}
-
-/// Reproject only near the old fraction, with direction and ambiguity guards at crossings.
-fn project_anchor_on_outline(anchor: &BoundaryAnchor, outline: &Track) -> Option<f64> {
+    reference_pct: f64,
+    outline: &Track,
+) -> Option<f64> {
     let n = outline.x.len();
-    if n < 2 || outline.y.len() != n || !anchor.pct_on_revision.is_finite() {
+    if n < 2 || outline.y.len() != n || !reference_pct.is_finite() {
         return None;
     }
     let count = if outline.closed { n } else { n - 1 };
@@ -374,21 +347,20 @@ fn project_anchor_on_outline(anchor: &BoundaryAnchor, outline: &Track) -> Option
             continue;
         }
         let length = length_squared.sqrt();
-        if (dx * anchor.dir_x + dy * anchor.dir_y) / length < 0.35 {
+        if (dx * dir_x + dy * dir_y) / length < 0.35 {
             continue;
         }
-        let along =
-            (((anchor.x_m - ax) * dx + (anchor.y_m - ay) * dy) / length_squared).clamp(0.0, 1.0);
+        let along = (((x - ax) * dx + (y - ay) * dy) / length_squared).clamp(0.0, 1.0);
         let pct = (index as f64 + f64::from(along)) / count as f64;
         let progress_distance = if outline.closed {
-            cyclic_progress_distance(anchor.pct_on_revision, pct)
+            cyclic_progress_distance(reference_pct, pct)
         } else {
-            (anchor.pct_on_revision - pct).abs()
+            (reference_pct - pct).abs()
         };
         if progress_distance > 0.05 {
             continue;
         }
-        let lateral = (anchor.x_m - (ax + along * dx)).hypot(anchor.y_m - (ay + along * dy));
+        let lateral = (x - (ax + along * dx)).hypot(y - (ay + along * dy));
         if lateral.is_finite() && lateral <= 30.0 {
             matches.push((pct, lateral));
         }
@@ -410,6 +382,11 @@ fn project_anchor_on_outline(anchor: &BoundaryAnchor, outline: &Track) -> Option
     } else {
         best_pct.clamp(0.0, 1.0)
     })
+}
+
+fn cyclic_progress_distance(a: f64, b: f64) -> f64 {
+    let difference = (a - b).abs().rem_euclid(1.0);
+    difference.min(1.0 - difference)
 }
 
 fn candidates_project_continuously(history: &CandidateHistory, outline: &Track) -> bool {
@@ -444,14 +421,14 @@ fn candidates_project_continuously(history: &CandidateHistory, outline: &Track) 
                 return false;
             }
             let point = candidate.points[index];
-            let anchor = BoundaryAnchor {
-                x_m: point.0,
-                y_m: point.1,
-                dir_x: dx / length,
-                dir_y: dy / length,
-                pct_on_revision: index as f64 / segments as f64,
-            };
-            let Some(pct) = project_anchor_on_outline(&anchor, outline) else {
+            let Some(pct) = project_directed_on_outline(
+                point.0,
+                point.1,
+                dx / length,
+                dy / length,
+                index as f64 / segments as f64,
+                outline,
+            ) else {
                 return false;
             };
             if let Some(previous) = previous {
@@ -470,47 +447,555 @@ fn candidates_project_continuously(history: &CandidateHistory, outline: &Track) 
     })
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct SectorFile {
-    schema_version: u32,
-    key: EvoTrackKey,
-    track_length_m: f64,
-    status: Status,
-    sector_starts: Vec<f64>,
-    observations: Vec<Observation>,
+fn geometry_path(root: &Path, key: &EvoTrackKey) -> PathBuf {
+    root.join("geometry")
+        .join(format!("{:016x}.json", key.hash()))
 }
 
-#[cfg(test)]
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct LayoutFile {
-    schema_version: u32,
-    key: EvoTrackKey,
-    track: Track,
-    from_valid_lap: bool,
+fn learned_path(root: &Path, key: &EvoTrackKey) -> PathBuf {
+    root.join("learned")
+        .join(format!("{:016x}.json", key.hash()))
+}
+
+const NATIVE_DOMAIN: &str = "evo.graphics.npos@1244.v1";
+
+fn native_sector_path(root: &Path, key: &EvoTrackKey) -> PathBuf {
+    root.join("sectors")
+        .join(format!("{:016x}.json", key.hash()))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct EvoLearnedFile {
+struct OriginObservation {
+    start_finish_npos: f64,
+    event_fingerprint: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeSectorObservation {
+    start_finish_npos: f64,
+    split_end_npos: Vec<f64>,
+    fingerprint: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NativeSectorFileV1 {
+    schema_version: u32,
+    coordinate_domain: String,
+    shared_memory_version: String,
+    key: EvoTrackKey,
+    track_length_m: f64,
+    topology: RouteTopology,
+    origin_observations: Vec<OriginObservation>,
+    sector_observations: Vec<NativeSectorObservation>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct NativeSectorModel {
+    pub origin: f64,
+    pub raw_boundaries: Vec<f64>,
+    pub starts: Vec<f64>,
+    pub sector_model_confirmed: bool,
+}
+
+pub(super) fn load_native_model(
+    root: &Path,
+    request: &SessionRequest,
+) -> Option<NativeSectorModel> {
+    NativeSectorFileV1::load(root, request)?.confirmed_model()
+}
+
+fn circular_center(values: &[f64]) -> Option<f64> {
+    let reference = *values.first()?;
+    let lifted: Vec<f64> = values
+        .iter()
+        .map(|v| reference + (v - reference + 0.5).rem_euclid(1.0) - 0.5)
+        .collect();
+    let center = median(lifted.clone());
+    let deviations: Vec<_> = lifted.iter().map(|v| (v - center).abs()).collect();
+    if deviations.iter().any(|d| *d > MAX_CONFIRMED_DEVIATION)
+        || median(deviations) > MAX_PROMOTION_MAD
+    {
+        return None;
+    }
+    Some(center.rem_euclid(1.0))
+}
+
+impl NativeSectorFileV1 {
+    fn load_or_initialize(root: &Path, request: &SessionRequest) -> io::Result<Self> {
+        let path = native_sector_path(root, &request.key);
+        if read_schema_version(&path, MAX_LEARNED_BYTES) == Some(2) {
+            archive_v2_sector_file(&path)?;
+        }
+        if let Some(file) = Self::load(root, request) {
+            return Ok(file);
+        }
+        let file = Self::blank(request);
+        file.save(root, request)?;
+        Ok(file)
+    }
+
+    fn confirmed_model(&self) -> Option<NativeSectorModel> {
+        if self.topology != RouteTopology::Closed {
+            return None;
+        }
+        let mut best: Option<(&NativeSectorObservation, Vec<&NativeSectorObservation>)> = None;
+        let mut tied = false;
+        for reference in &self.sector_observations {
+            let group: Vec<_> = self
+                .sector_observations
+                .iter()
+                .filter(|candidate| {
+                    candidate.split_end_npos.len() == reference.split_end_npos.len()
+                        && cyclic_progress_distance(
+                            candidate.start_finish_npos,
+                            reference.start_finish_npos,
+                        ) <= 2.0 * MAX_CONFIRMED_DEVIATION
+                        && candidate
+                            .split_end_npos
+                            .iter()
+                            .zip(&reference.split_end_npos)
+                            .all(|(a, b)| {
+                                cyclic_progress_distance(*a, *b) <= 2.0 * MAX_CONFIRMED_DEVIATION
+                            })
+                })
+                .collect();
+            if group.len() < MIN_CONFIRM_LAPS {
+                continue;
+            }
+            let origin = circular_center(
+                &group
+                    .iter()
+                    .map(|o| o.start_finish_npos)
+                    .collect::<Vec<_>>(),
+            );
+            let splits_valid = (0..reference.split_end_npos.len()).all(|i| {
+                circular_center(
+                    &group
+                        .iter()
+                        .map(|o| o.split_end_npos[i])
+                        .collect::<Vec<_>>(),
+                )
+                .is_some()
+            });
+            if origin.is_none() || !splits_valid {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|(_, prior)| group.len() > prior.len())
+            {
+                best = Some((reference, group));
+                tied = false;
+            } else if let Some((_, prior)) = best.as_ref()
+                && group.len() == prior.len()
+                && group.iter().any(|candidate| {
+                    !prior
+                        .iter()
+                        .any(|old| old.fingerprint == candidate.fingerprint)
+                })
+            {
+                tied = true;
+            }
+        }
+        if tied {
+            best = None;
+        }
+        let Some((reference, group)) = best else {
+            let mut origin_group: Option<Vec<&OriginObservation>> = None;
+            let mut ambiguous = false;
+            for reference in &self.origin_observations {
+                let group: Vec<_> = self
+                    .origin_observations
+                    .iter()
+                    .filter(|candidate| {
+                        cyclic_progress_distance(
+                            reference.start_finish_npos,
+                            candidate.start_finish_npos,
+                        ) <= 2.0 * MAX_CONFIRMED_DEVIATION
+                    })
+                    .collect();
+                if group.len() < MIN_CONFIRM_LAPS
+                    || circular_center(
+                        &group
+                            .iter()
+                            .map(|o| o.start_finish_npos)
+                            .collect::<Vec<_>>(),
+                    )
+                    .is_none()
+                {
+                    continue;
+                }
+                if origin_group
+                    .as_ref()
+                    .is_none_or(|old| group.len() > old.len())
+                {
+                    origin_group = Some(group);
+                    ambiguous = false;
+                } else if let Some(old) = origin_group.as_ref()
+                    && group.len() == old.len()
+                    && group.iter().any(|candidate| {
+                        !old.iter()
+                            .any(|prior| prior.event_fingerprint == candidate.event_fingerprint)
+                    })
+                {
+                    ambiguous = true;
+                }
+            }
+            if ambiguous {
+                return None;
+            }
+            let group = origin_group?;
+            let origin = circular_center(
+                &group
+                    .iter()
+                    .map(|o| o.start_finish_npos)
+                    .collect::<Vec<_>>(),
+            )?;
+            return Some(NativeSectorModel {
+                origin,
+                raw_boundaries: Vec::new(),
+                starts: FALLBACK_SECTORS.to_vec(),
+                sector_model_confirmed: false,
+            });
+        };
+        let origin = circular_center(
+            &group
+                .iter()
+                .map(|o| o.start_finish_npos)
+                .collect::<Vec<_>>(),
+        )?;
+        let raw_boundaries: Vec<_> = (0..reference.split_end_npos.len())
+            .map(|i| {
+                circular_center(
+                    &group
+                        .iter()
+                        .map(|o| o.split_end_npos[i])
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Option<_>>()?;
+        let phases: Vec<_> = raw_boundaries
+            .iter()
+            .map(|v| (v - origin).rem_euclid(1.0))
+            .collect();
+        if !valid_sector_boundaries_for_length(&phases, self.track_length_m) {
+            return None;
+        }
+        let mut starts = vec![0.0];
+        starts.extend(phases);
+        Some(NativeSectorModel {
+            origin,
+            raw_boundaries,
+            starts,
+            sector_model_confirmed: true,
+        })
+    }
+
+    fn blank(request: &SessionRequest) -> Self {
+        Self {
+            schema_version: 1,
+            coordinate_domain: NATIVE_DOMAIN.into(),
+            shared_memory_version: "1.0".into(),
+            key: request.key.clone(),
+            track_length_m: request.track_length_m,
+            topology: request.key.topology(),
+            origin_observations: Vec::new(),
+            sector_observations: Vec::new(),
+        }
+    }
+
+    fn valid(&self, request: &SessionRequest) -> bool {
+        if self.schema_version != 1
+            || self.coordinate_domain != NATIVE_DOMAIN
+            || self.shared_memory_version != "1.0"
+            || self.key != request.key
+            || !self.key.is_valid()
+            || self.topology != self.key.topology()
+            || !self.track_length_m.is_finite()
+            || (self.track_length_m - request.track_length_m).abs() > 1.0
+            || self.origin_observations.len() > MAX_OBSERVATIONS
+            || self.sector_observations.len() > MAX_OBSERVATIONS
+        {
+            return false;
+        }
+        let valid_position = |n: f64| n.is_finite() && (0.0..=1.0).contains(&n);
+        let mut origins = HashSet::new();
+        if self
+            .origin_observations
+            .iter()
+            .any(|o| !valid_position(o.start_finish_npos) || !origins.insert(o.event_fingerprint))
+        {
+            return false;
+        }
+        let mut sectors = HashSet::new();
+        self.sector_observations.iter().all(|o| {
+            let phases: Vec<_> = o
+                .split_end_npos
+                .iter()
+                .map(|n| (n - o.start_finish_npos).rem_euclid(1.0))
+                .collect();
+            valid_position(o.start_finish_npos)
+                && o.split_end_npos.iter().all(|n| valid_position(*n))
+                && sectors.insert(o.fingerprint)
+                && valid_sector_boundaries_for_length(&phases, self.track_length_m)
+        })
+    }
+
+    fn read(path: &Path, request: &SessionRequest) -> Option<Self> {
+        if fs::metadata(path).ok()?.len() > MAX_LEARNED_BYTES {
+            return None;
+        }
+        let file: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        file.valid(request).then_some(file)
+    }
+
+    fn load(root: &Path, request: &SessionRequest) -> Option<Self> {
+        let path = native_sector_path(root, &request.key);
+        Self::read(&path, request).or_else(|| Self::read(&backup_path(&path), request))
+    }
+
+    fn save(&self, root: &Path, request: &SessionRequest) -> io::Result<()> {
+        if !self.valid(request) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid EVO native sector cache",
+            ));
+        }
+        let path = native_sector_path(root, &request.key);
+        let backup = backup_path(&path);
+        fs::create_dir_all(path.parent().unwrap_or(root))?;
+        if fs::metadata(&backup).is_ok_and(|m| m.len() > MAX_LEARNED_BYTES)
+            || read_schema_version(&backup, MAX_LEARNED_BYTES).is_some_and(|v| v != 1)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "incompatible EVO sector backup",
+            ));
+        }
+        if let Ok(bytes) = fs::read(&backup)
+            && let Ok(other) = serde_json::from_slice::<Self>(&bytes)
+            && other.key != self.key
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EVO sector cache key collision",
+            ));
+        }
+        if let Some(version) = read_schema_version(&path, MAX_LEARNED_BYTES) {
+            if version == 2 {
+                archive_v2_sector_file(&path)?;
+            } else if version != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incompatible EVO sector schema",
+                ));
+            }
+        }
+        if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LEARNED_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized EVO sector cache",
+            ));
+        }
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(other) = serde_json::from_slice::<Self>(&bytes)
+            && other.key != self.key
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EVO sector cache key collision",
+            ));
+        }
+        if path.exists()
+            && Self::read(&path, request).is_none()
+            && Self::read(&backup, request).is_some()
+        {
+            fs::remove_file(&path)?;
+        }
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        if bytes.len() as u64 > MAX_LEARNED_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "EVO sector cache too large",
+            ));
+        }
+        atomic_replace(&path, &bytes)
+    }
+}
+
+fn archive_v2_sector_file(path: &Path) -> io::Result<()> {
+    let bytes = fs::read(path)?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid sector cache path"))?;
+    for index in 0..10_000 {
+        let suffix = if index == 0 {
+            String::new()
+        } else {
+            format!(".{index}")
+        };
+        let archive = path.with_file_name(format!("{stem}.legacy-v2{suffix}.json"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&archive)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                    let _ = fs::remove_file(&archive);
+                    return Err(error);
+                }
+                return fs::remove_file(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "no free legacy sector archive name",
+    ))
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct GeometryOutline {
+    pub name: String,
+    pub length: f64,
+    pub x: Vec<f32>,
+    pub y: Vec<f32>,
+    pub closed: bool,
+    pub geometry_revision: u32,
+}
+
+impl From<&Track> for GeometryOutline {
+    fn from(track: &Track) -> Self {
+        Self {
+            name: track.name.clone(),
+            length: track.length,
+            x: track.x.clone(),
+            y: track.y.clone(),
+            closed: track.closed,
+            geometry_revision: track.geometry_revision,
+        }
+    }
+}
+
+impl GeometryOutline {
+    fn track(&self) -> Track {
+        Track {
+            name: self.name.clone(),
+            length: self.length,
+            x: self.x.clone(),
+            y: self.y.clone(),
+            closed: self.closed,
+            geometry_revision: self.geometry_revision,
+            sectors: FALLBACK_SECTORS.to_vec(),
+            ..Track::default()
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CalibrationPair {
+    pub raw_npos: f64,
+    pub x_m: f32,
+    pub y_m: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct GeometryCalibrationRun {
+    pub fingerprint: u64,
+    pub points: Vec<CalibrationPair>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct NativeToOutlineMap {
+    pub coordinate_domain: String,
+    pub geometry_revision: u32,
+    pub raw_npos_knots: Vec<f64>,
+    pub source_fingerprints: Vec<u64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GeometryFileV1 {
     schema_version: u32,
     key: EvoTrackKey,
     track_length_m: f64,
     topology: RouteTopology,
     sampling_domain: SamplingDomain,
-    active_outline: Option<Track>,
+    active_outline: Option<GeometryOutline>,
     outline_valid: bool,
     next_session_id: u64,
     candidate_pool: CandidateHistory,
-    observations: Vec<Observation>,
+    #[serde(default)]
+    calibration_runs: Vec<GeometryCalibrationRun>,
+    #[serde(default)]
+    native_to_outline: Option<NativeToOutlineMap>,
 }
 
-impl EvoLearnedFile {
+/// Geometry-only view of production v3 files; obsolete sector fields are ignored.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyGeometryV3 {
+    schema_version: u32,
+    key: EvoTrackKey,
+    track_length_m: f64,
+    topology: RouteTopology,
+    sampling_domain: SamplingDomain,
+    active_outline: Option<GeometryOutline>,
+    outline_valid: bool,
+    next_session_id: u64,
+    candidate_pool: CandidateHistory,
+}
+
+impl LegacyGeometryV3 {
+    fn into_geometry(self) -> Option<GeometryFileV1> {
+        (self.schema_version == LEARNED_SCHEMA_VERSION).then_some(GeometryFileV1 {
+            schema_version: 1,
+            key: self.key,
+            track_length_m: self.track_length_m,
+            topology: self.topology,
+            sampling_domain: self.sampling_domain,
+            active_outline: self.active_outline,
+            outline_valid: self.outline_valid,
+            next_session_id: self.next_session_id,
+            candidate_pool: self.candidate_pool,
+            calibration_runs: Vec::new(),
+            native_to_outline: None,
+        })
+    }
+}
+
+impl GeometryFileV1 {
+    fn refit_mapping(&mut self) -> bool {
+        if !self.outline_valid {
+            return false;
+        }
+        let Some(outline) = self.active_outline.as_ref() else {
+            return false;
+        };
+        let Some(map) = super::geometry_mapping::fit(outline, &self.calibration_runs) else {
+            return false;
+        };
+        if !self.valid_map(&map) || super::geometry_mapping::query(&map, 0.0).is_none() {
+            return false;
+        }
+        self.native_to_outline = Some(map);
+        true
+    }
+
     fn blank(request: &SessionRequest) -> Self {
         Self {
-            schema_version: LEARNED_SCHEMA_VERSION,
+            schema_version: 1,
             key: request.key.clone(),
             track_length_m: request.track_length_m,
             topology: request.key.topology(),
@@ -519,12 +1004,103 @@ impl EvoLearnedFile {
             outline_valid: false,
             next_session_id: 1,
             candidate_pool: CandidateHistory::default(),
-            observations: Vec::new(),
+            calibration_runs: Vec::new(),
+            native_to_outline: None,
         }
     }
+    fn valid_run(run: &GeometryCalibrationRun) -> bool {
+        if !(128..=256).contains(&run.points.len())
+            || !run.points.iter().all(|p| {
+                p.raw_npos.is_finite()
+                    && (0.0..=1.0).contains(&p.raw_npos)
+                    && p.x_m.is_finite()
+                    && p.y_m.is_finite()
+                    && p.x_m.abs() <= 100_000.0
+                    && p.y_m.abs() <= 100_000.0
+            })
+        {
+            return false;
+        }
+        let mut coverage = 0.0;
+        for pair in run.points.windows(2) {
+            let step = (pair[1].raw_npos - pair[0].raw_npos + 0.5).rem_euclid(1.0) - 0.5;
+            if step <= 0.0 || step > 0.025 {
+                return false;
+            }
+            coverage += step;
+        }
+        (0.95..=1.025).contains(&coverage)
+    }
+    fn read(source: &Path, request: &SessionRequest) -> Option<Self> {
+        if fs::metadata(source).ok()?.len() > MAX_LEARNED_BYTES {
+            return None;
+        }
+        let mut value: serde_json::Value = serde_json::from_slice(&fs::read(source).ok()?).ok()?;
+        let object = value.as_object_mut()?;
+        let runs = object
+            .remove("calibrationRuns")
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default();
+        let map = object.remove("nativeToOutline");
+        let mut file: Self = serde_json::from_value(value).ok()?;
+        if !file.valid_geometry(request) {
+            return None;
+        }
+        let mut fingerprints = HashSet::new();
+        file.calibration_runs = runs
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<GeometryCalibrationRun>(v).ok())
+            .filter(|run| Self::valid_run(run) && fingerprints.insert(run.fingerprint))
+            .rev()
+            .take(4)
+            .collect();
+        file.calibration_runs.reverse();
+        file.native_to_outline = map
+            .and_then(|v| serde_json::from_value::<NativeToOutlineMap>(v).ok())
+            .filter(|map| file.valid_map(map));
+        Some(file)
+    }
 
-    fn valid(&self, request: &SessionRequest) -> bool {
-        if self.schema_version != LEARNED_SCHEMA_VERSION
+    fn valid_map(&self, map: &NativeToOutlineMap) -> bool {
+        if map.coordinate_domain != "evo.graphics.npos@1244.v1"
+            || self.active_outline.as_ref().is_none_or(|outline| {
+                !outline.closed || outline.geometry_revision != map.geometry_revision
+            })
+            || !self.outline_valid
+            || map.raw_npos_knots.len() != 256
+            || map.source_fingerprints.is_empty()
+            || map.source_fingerprints.len() > 4
+            || map
+                .raw_npos_knots
+                .iter()
+                .any(|v| !v.is_finite() || !(0.0..1.0).contains(v))
+        {
+            return false;
+        }
+        let mut sources = HashSet::new();
+        if map.source_fingerprints.iter().any(|id| {
+            !sources.insert(*id)
+                || !self
+                    .calibration_runs
+                    .iter()
+                    .any(|run| run.fingerprint == *id)
+        }) {
+            return false;
+        }
+        let mut sum = 0.0;
+        for i in 0..256 {
+            let step = (map.raw_npos_knots[(i + 1) % 256] - map.raw_npos_knots[i]).rem_euclid(1.0);
+            if step <= 0.0 || step > 0.04 {
+                return false;
+            }
+            sum += step;
+        }
+        (sum - 1.0).abs() <= 1e-6
+    }
+
+    fn valid_geometry(&self, request: &SessionRequest) -> bool {
+        if (self.outline_valid && self.active_outline.is_none())
+            || self.schema_version != 1
             || self.key != request.key
             || !self.key.is_valid()
             || !self.track_length_m.is_finite()
@@ -532,137 +1108,133 @@ impl EvoLearnedFile {
             || self.topology != self.key.topology()
             || self.sampling_domain != SamplingDomain::MeasuredDistance
             || self.next_session_id == 0
-            || self.next_session_id <= self.candidate_pool.last_session_id()
-            || self.observations.len() > MAX_OBSERVATIONS
             || !self.candidate_pool.is_valid(
                 &self.key.outline_key(),
                 self.topology,
                 self.sampling_domain,
             )
-            || self.candidate_pool.candidates().any(|candidate| {
-                candidate.measured_length().is_none_or(|length| {
+            || self.next_session_id <= self.candidate_pool.last_session_id()
+            || self.candidate_pool.candidates().any(|c| {
+                c.measured_length().is_none_or(|length| {
                     !(request.track_length_m * 0.7..=request.track_length_m * 1.3).contains(&length)
                 })
             })
         {
             return false;
         }
-        let Some(track) = &self.active_outline else {
-            return self.observations.is_empty() && self.candidate_pool.session_count() == 0;
+        let Some(outline) = &self.active_outline else {
+            return true;
         };
-        if track.name != request.track_name
-            || (track.length - request.track_length_m).abs() > 1.0
-            || track.geometry_revision == 0
-            || track.geometry_revision == u32::MAX
-            || track.closed != (self.topology == RouteTopology::Closed)
-            || track.x.len() != 1000
-            || track.y.len() != 1000
-            || !(1..=10).contains(&track.sectors.len())
-            || track.sectors.first() != Some(&0.0)
-            || track
-                .sectors
-                .iter()
-                .any(|v| !v.is_finite() || !(0.0..1.0).contains(v))
-            || track.sectors.windows(2).any(|pair| pair[0] >= pair[1])
-            || track
+        if outline.name != request.track_name
+            || !outline.length.is_finite()
+            || (outline.length - request.track_length_m).abs() > 1.0
+            || outline.geometry_revision == 0
+            || outline.geometry_revision == u32::MAX
+            || outline.closed != (self.topology == RouteTopology::Closed)
+            || outline.x.len() != 1000
+            || outline.y.len() != 1000
+            || outline
                 .x
                 .iter()
-                .chain(&track.y)
+                .chain(&outline.y)
                 .any(|v| !v.is_finite() || v.abs() > 100_000.0)
         {
             return false;
         }
-        let segments = if track.closed {
-            track.x.len()
-        } else {
-            track.x.len() - 1
-        };
+        let count = if outline.closed { 1000 } else { 999 };
         let mut length = 0.0;
-        for index in 0..segments {
-            let next = (index + 1) % track.x.len();
+        for i in 0..count {
+            let next = (i + 1) % 1000;
             let segment =
-                f64::from((track.x[next] - track.x[index]).hypot(track.y[next] - track.y[index]));
+                f64::from((outline.x[next] - outline.x[i]).hypot(outline.y[next] - outline.y[i]));
             if !segment.is_finite() || segment > 100.0 {
                 return false;
             }
             length += segment;
         }
-        if !(request.track_length_m * 0.7..=request.track_length_m * 1.3).contains(&length) {
-            return false;
-        }
-        let mut fingerprints = HashSet::new();
-        self.observations.iter().all(|observation| {
-            observation.reference_revision == track.geometry_revision
-                && fingerprints.insert(observation.fingerprint)
-                && observation.anchors.len() == observation.boundaries.len()
-                && valid_sector_boundaries_for_length(&observation.boundaries, self.track_length_m)
-                && observation
-                    .anchors
-                    .iter()
-                    .zip(&observation.boundaries)
-                    .all(|(anchor, &pct)| {
-                        anchor.pct_on_revision == pct
-                            && anchor.x_m.is_finite()
-                            && anchor.y_m.is_finite()
-                            && anchor.dir_x.is_finite()
-                            && anchor.dir_y.is_finite()
-                            && (anchor.dir_x.hypot(anchor.dir_y) - 1.0).abs() <= 0.01
-                            && project_anchor_on_outline(anchor, track).is_some_and(|projected| {
-                                let delta = if track.closed {
-                                    cyclic_progress_distance(projected, pct)
-                                } else {
-                                    (projected - pct).abs()
-                                };
-                                delta <= 0.002
-                            })
-                    })
-        })
+        (request.track_length_m * 0.7..=request.track_length_m * 1.3).contains(&length)
     }
 
-    fn load(root: &Path, request: &SessionRequest) -> Option<Self> {
-        let path = learned_path(root, &request.key);
-        [path.clone(), backup_path(&path)].iter().find_map(|path| {
-            if fs::metadata(path).ok()?.len() > MAX_LEARNED_BYTES {
-                return None;
+    fn load_or_migrate(root: &Path, request: &SessionRequest) -> Option<Self> {
+        let path = geometry_path(root, &request.key);
+        let protected = read_schema_version(&path, MAX_LEARNED_BYTES).is_some_and(|v| v != 1);
+        for source in [&path, &backup_path(&path)] {
+            if let Some(file) = Self::read(source, request) {
+                return Some(file);
             }
-            let file: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
-            file.valid(request).then_some(file)
-        })
+        }
+        if protected {
+            return None;
+        }
+        let old = learned_path(root, &request.key);
+        for source in [&old, &backup_path(&old)] {
+            if !fs::metadata(source).is_ok_and(|m| m.len() <= MAX_LEARNED_BYTES) {
+                continue;
+            }
+            let Ok(bytes) = fs::read(source) else {
+                continue;
+            };
+            let Ok(legacy) = serde_json::from_slice::<LegacyGeometryV3>(&bytes) else {
+                continue;
+            };
+            let Some(file) = legacy.into_geometry() else {
+                continue;
+            };
+            if !file.valid_geometry(request) {
+                continue;
+            }
+            if let Err(error) = file.save(root, request) {
+                eprintln!("EVO geometry migration failed: {error}");
+            }
+            return Some(file);
+        }
+        None
     }
 
     fn save(&self, root: &Path, request: &SessionRequest) -> io::Result<()> {
-        if !self.valid(request) {
+        if !self.valid_geometry(request) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "invalid EVO learned state",
+                "invalid EVO geometry",
             ));
         }
-        let path = learned_path(root, &request.key);
-        fs::create_dir_all(path.parent().unwrap_or(root))?;
-        for existing in [&path, &backup_path(&path)] {
-            if fs::metadata(existing).is_ok_and(|metadata| metadata.len() > MAX_LEARNED_BYTES) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "oversized EVO cache cannot be safely replaced",
-                ));
-            }
-            if read_schema_version(existing, MAX_LEARNED_BYTES)
-                .is_some_and(|version| version > u64::from(LEARNED_SCHEMA_VERSION))
+        let mut fingerprints = HashSet::new();
+        if self.calibration_runs.len() > 4
+            || self
+                .calibration_runs
+                .iter()
+                .any(|run| !Self::valid_run(run) || !fingerprints.insert(run.fingerprint))
+            || self
+                .native_to_outline
+                .as_ref()
+                .is_some_and(|map| !self.valid_map(map))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid EVO geometry calibration",
+            ));
+        }
+        let path = geometry_path(root, &request.key);
+        let backup = backup_path(&path);
+        for existing in [&path, &backup] {
+            if fs::metadata(existing).is_ok_and(|m| m.len() > MAX_LEARNED_BYTES)
+                || read_schema_version(existing, MAX_LEARNED_BYTES).is_some_and(|v| v != 1)
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "newer EVO learned state",
+                    "incompatible EVO geometry schema or size",
                 ));
             }
-            if fs::metadata(existing).is_ok_and(|metadata| metadata.len() <= MAX_LEARNED_BYTES)
-                && fs::read(existing)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-                    .is_some_and(|other| other.key != self.key)
+            if let Ok(bytes) = fs::read(existing)
+                && let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(key) = value
+                    .get("key")
+                    .and_then(|v| serde_json::from_value::<EvoTrackKey>(v.clone()).ok())
+                && key != self.key
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "EVO learned cache key collision",
+                    "EVO geometry cache key collision",
                 ));
             }
         }
@@ -670,370 +1242,18 @@ impl EvoLearnedFile {
         if bytes.len() as u64 > MAX_LEARNED_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "EVO learned state too large",
+                "EVO geometry too large",
             ));
         }
-        let backup = backup_path(&path);
-        let read_valid = |source: &Path| {
-            fs::metadata(source).is_ok_and(|metadata| metadata.len() <= MAX_LEARNED_BYTES)
-                && fs::read(source)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Self>(&bytes).ok())
-                    .is_some_and(|file| file.valid(request))
-        };
-        if path.exists() && !read_valid(&path) && read_valid(&backup) {
+        fs::create_dir_all(path.parent().unwrap_or(root))?;
+        if path.exists()
+            && Self::read(&path, request).is_none()
+            && Self::read(&backup, request).is_some()
+        {
             fs::remove_file(&path)?;
         }
         atomic_replace(&path, &bytes)
     }
-}
-
-fn learned_path(root: &Path, key: &EvoTrackKey) -> PathBuf {
-    root.join("learned")
-        .join(format!("{:016x}.json", key.hash()))
-}
-
-#[derive(Clone, Default)]
-struct SectorEstimator {
-    observations: VecDeque<Observation>,
-    quarantined: VecDeque<Observation>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ObserveResult {
-    Accepted,
-    Duplicate,
-    Invalid,
-    Quarantined { new_cluster: bool },
-}
-
-impl SectorEstimator {
-    fn migrate_to(&self, outline: &Track, revision: u32, track_length_m: f64) -> Option<Self> {
-        if revision == 0 {
-            return None;
-        }
-        let old_confirmed = self.confirmed_starts();
-        let mut migrated = Self::default();
-        for observation in &self.observations {
-            let mut updated = observation.clone();
-            let mut fractions = Vec::with_capacity(updated.anchors.len());
-            let mut failed = false;
-            for anchor in &mut updated.anchors {
-                if let Some(pct) = project_anchor_on_outline(anchor, outline) {
-                    anchor.pct_on_revision = pct;
-                    fractions.push(pct);
-                } else {
-                    failed = true;
-                    break;
-                }
-            }
-            if failed || !valid_sector_boundaries_for_length(&fractions, track_length_m) {
-                continue;
-            }
-            updated.boundaries = fractions;
-            updated.reference_revision = revision;
-            migrated.observations.push_back(updated);
-        }
-        if let Some(old) = old_confirmed {
-            let new = migrated.confirmed_starts()?;
-            if old.len() != new.len() {
-                return None;
-            }
-        }
-        Some(migrated)
-    }
-
-    #[cfg(test)]
-    fn from_file(path: &Path, key: &EvoTrackKey, actual_length: f64) -> Self {
-        let file = read_sector_file(path)
-            .filter(|file| valid_sector_file(file, key, actual_length))
-            .or_else(|| {
-                read_sector_file(&backup_path(path))
-                    .filter(|file| valid_sector_file(file, key, actual_length))
-            });
-        let Some(file) = file else {
-            return Self::default();
-        };
-        Self {
-            observations: file.observations.into(),
-            quarantined: VecDeque::new(),
-        }
-    }
-
-    #[cfg(test)]
-    fn observe(&mut self, s2: f64, s3: f64, fingerprint: u64) -> bool {
-        self.observe_detailed(s2, s3, fingerprint) == ObserveResult::Accepted
-    }
-
-    #[cfg(test)]
-    fn observe_detailed(&mut self, s2: f64, s3: f64, fingerprint: u64) -> ObserveResult {
-        self.observe_boundaries(vec![s2, s3], fingerprint)
-    }
-
-    #[cfg(test)]
-    fn observe_boundaries(&mut self, boundaries: Vec<f64>, fingerprint: u64) -> ObserveResult {
-        let anchors = boundaries
-            .iter()
-            .map(|&pct| BoundaryAnchor {
-                x_m: (pct * 100.0) as f32,
-                y_m: 0.0,
-                dir_x: 1.0,
-                dir_y: 0.0,
-                pct_on_revision: pct,
-            })
-            .collect();
-        self.observe_anchors(anchors, 1, fingerprint)
-    }
-
-    fn observe_anchors(
-        &mut self,
-        anchors: Vec<BoundaryAnchor>,
-        reference_revision: u32,
-        fingerprint: u64,
-    ) -> ObserveResult {
-        let boundaries: Vec<_> = anchors
-            .iter()
-            .map(|anchor| anchor.pct_on_revision)
-            .collect();
-        if !valid_sector_boundaries(&boundaries, MIN_SECTOR_WIDTH)
-            || reference_revision == 0
-            || self
-                .observations
-                .front()
-                .is_some_and(|item| item.reference_revision != reference_revision)
-            || anchors.iter().any(|a| {
-                !a.x_m.is_finite()
-                    || !a.y_m.is_finite()
-                    || !a.dir_x.is_finite()
-                    || !a.dir_y.is_finite()
-                    || (a.dir_x.hypot(a.dir_y) - 1.0).abs() > 0.01
-            })
-        {
-            return ObserveResult::Invalid;
-        }
-        if self
-            .observations
-            .iter()
-            .any(|item| item.fingerprint == fingerprint)
-            || self
-                .quarantined
-                .iter()
-                .any(|item| item.fingerprint == fingerprint)
-        {
-            return ObserveResult::Duplicate;
-        }
-        if let Some(starts) = self.confirmed_starts()
-            && (starts.len() != boundaries.len() + 1
-                || boundaries
-                    .iter()
-                    .zip(&starts[1..])
-                    .any(|(a, b)| (a - b).abs() > MAX_CONFIRMED_DEVIATION)
-                || self.observations.iter().any(|old| {
-                    old.anchors.len() == anchors.len()
-                        && old
-                            .anchors
-                            .iter()
-                            .zip(&anchors)
-                            .any(|(a, b)| (a.x_m - b.x_m).hypot(a.y_m - b.y_m) > 35.0)
-                }))
-        {
-            self.quarantined.push_back(Observation {
-                boundaries,
-                anchors,
-                reference_revision,
-                fingerprint,
-            });
-            while self.quarantined.len() > MAX_QUARANTINED {
-                self.quarantined.pop_front();
-            }
-            return ObserveResult::Quarantined {
-                new_cluster: stable_cluster(self.quarantined.iter().collect()).1,
-            };
-        }
-        self.observations.push_back(Observation {
-            boundaries,
-            anchors,
-            reference_revision,
-            fingerprint,
-        });
-        while self.observations.len() > MAX_OBSERVATIONS {
-            self.observations.pop_front();
-        }
-        ObserveResult::Accepted
-    }
-
-    fn status_and_starts(&self) -> (Status, Vec<f64>) {
-        let (cluster, is_confirmed) = self.stable_cluster();
-        if cluster.is_empty() {
-            return (Status::Provisional, FALLBACK_SECTORS.to_vec());
-        }
-        let mut starts = vec![0.0];
-        for index in 0..cluster[0].boundaries.len() {
-            starts.push(median(
-                cluster.iter().map(|item| item.boundaries[index]).collect(),
-            ));
-        }
-        (
-            if is_confirmed {
-                Status::Confirmed
-            } else {
-                Status::Provisional
-            },
-            starts,
-        )
-    }
-
-    fn confirmed_starts(&self) -> Option<Vec<f64>> {
-        let (status, starts) = self.status_and_starts();
-        (status == Status::Confirmed).then_some(starts)
-    }
-
-    fn stable_cluster(&self) -> (Vec<&Observation>, bool) {
-        stable_cluster(self.observations.iter().collect())
-    }
-}
-
-fn stable_cluster(items: Vec<&Observation>) -> (Vec<&Observation>, bool) {
-    if items.is_empty() {
-        return (Vec::new(), false);
-    }
-    let mut best = Vec::new();
-    for center in &items {
-        let cluster: Vec<_> = items
-            .iter()
-            .copied()
-            .filter(|item| {
-                item.boundaries.len() == center.boundaries.len()
-                    && item.reference_revision == center.reference_revision
-                    && item
-                        .boundaries
-                        .iter()
-                        .zip(&center.boundaries)
-                        .all(|(a, b)| (a - b).abs() <= MAX_CONFIRMED_DEVIATION)
-                    && item
-                        .anchors
-                        .iter()
-                        .zip(&center.anchors)
-                        .all(|(a, b)| (a.x_m - b.x_m).hypot(a.y_m - b.y_m) <= 35.0)
-            })
-            .collect();
-        if cluster.len() > best.len() {
-            best = cluster;
-        }
-    }
-    if best.is_empty() {
-        return (Vec::new(), false);
-    }
-    let confirmed = best.len() >= MIN_CONFIRM_LAPS
-        && (0..best[0].boundaries.len()).all(|index| {
-            let center = median(best.iter().map(|item| item.boundaries[index]).collect());
-            let deviations: Vec<_> = best
-                .iter()
-                .map(|item| (item.boundaries[index] - center).abs())
-                .collect();
-            deviations.iter().copied().fold(0.0, f64::max) <= MAX_CONFIRMED_DEVIATION
-                && median(deviations) <= MAX_PROMOTION_MAD
-        });
-    (best, confirmed)
-}
-
-#[cfg(test)]
-impl SectorEstimator {
-    fn save(&self, path: &Path, key: EvoTrackKey, actual_length: f64) -> io::Result<()> {
-        fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
-        let backup = backup_path(path);
-        for existing in [path, backup.as_path()] {
-            if read_sector_file(existing).is_some_and(|file| file.key != key) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "EVO sector cache key collision",
-                ));
-            }
-            if read_schema_version(existing, MAX_SIDECAR_BYTES)
-                .is_some_and(|version| version > u64::from(SCHEMA_VERSION))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "unsupported EVO sector cache version",
-                ));
-            }
-        }
-        let primary_valid = read_sector_file(path)
-            .is_some_and(|file| valid_sector_file(&file, &key, actual_length));
-        let backup_valid = read_sector_file(&backup)
-            .is_some_and(|file| valid_sector_file(&file, &key, actual_length));
-        if path.exists() && !primary_valid && backup_valid {
-            // Keep a recoverable confirmed copy out of the atomic-replace backup rotation.
-            fs::remove_file(path)?;
-        }
-        let (status, starts) = self.status_and_starts();
-        let file = SectorFile {
-            schema_version: SCHEMA_VERSION,
-            key,
-            track_length_m: actual_length,
-            status,
-            sector_starts: starts,
-            observations: self.observations.iter().cloned().collect(),
-        };
-        let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
-        atomic_replace(path, &bytes)
-    }
-}
-
-#[cfg(test)]
-fn valid_sector_file(file: &SectorFile, key: &EvoTrackKey, actual_length: f64) -> bool {
-    if file.schema_version != SCHEMA_VERSION
-        || !file.key.is_valid()
-        || &file.key != key
-        || !file.track_length_m.is_finite()
-        || (file.track_length_m - actual_length).abs() > 1.0
-        || file.observations.len() > MAX_OBSERVATIONS
-        || file.sector_starts.first() != Some(&0.0)
-        || !valid_sector_boundaries_for_length(
-            file.sector_starts.get(1..).unwrap_or_default(),
-            actual_length,
-        )
-    {
-        return false;
-    }
-    let mut estimator = SectorEstimator::default();
-    for observation in &file.observations {
-        if !valid_sector_boundaries_for_length(&observation.boundaries, actual_length)
-            || observation.reference_revision == 0
-            || estimator
-                .observations
-                .front()
-                .is_some_and(|known| known.reference_revision != observation.reference_revision)
-            || observation.anchors.len() != observation.boundaries.len()
-            || observation
-                .anchors
-                .iter()
-                .zip(&observation.boundaries)
-                .any(|(anchor, &pct)| {
-                    !anchor.x_m.is_finite()
-                        || !anchor.y_m.is_finite()
-                        || !anchor.dir_x.is_finite()
-                        || !anchor.dir_y.is_finite()
-                        || (anchor.dir_x.hypot(anchor.dir_y) - 1.0).abs() > 0.01
-                        || anchor.pct_on_revision != pct
-                })
-            || estimator
-                .observations
-                .iter()
-                .any(|known| known.fingerprint == observation.fingerprint)
-        {
-            return false;
-        }
-        estimator.observations.push_back(observation.clone());
-    }
-    let (computed_status, computed_starts) = estimator.status_and_starts();
-    computed_status == file.status
-        && file.sector_starts.len() == computed_starts.len()
-        && file
-            .sector_starts
-            .iter()
-            .zip(computed_starts)
-            .all(|(left, right)| (left - right).abs() <= 1e-9)
 }
 
 fn valid_sector_boundaries(boundaries: &[f64], width: f64) -> bool {
@@ -1068,89 +1288,6 @@ fn median(mut values: Vec<f64>) -> f64 {
     }
 }
 
-#[cfg(test)]
-fn sidecar_path(root: &Path, key: &EvoTrackKey) -> PathBuf {
-    root.join("sectors")
-        .join(format!("{:016x}.json", key.hash()))
-}
-
-#[cfg(test)]
-fn layout_path(root: &Path, key: &EvoTrackKey) -> PathBuf {
-    root.join("layouts")
-        .join(format!("{:016x}.json", key.hash()))
-}
-
-#[cfg(test)]
-fn load_layout(
-    path: &Path,
-    key: &EvoTrackKey,
-    track_name: &str,
-    track_length_m: f64,
-) -> Option<(Track, bool)> {
-    [path.to_path_buf(), backup_path(path)]
-        .iter()
-        .find_map(|candidate| {
-            let file = read_layout_file(candidate)?;
-            valid_layout_file(&file, key, track_name, track_length_m)
-        })
-}
-
-#[cfg(test)]
-fn save_layout(
-    path: &Path,
-    key: &EvoTrackKey,
-    track: &Track,
-    from_valid_lap: bool,
-) -> io::Result<()> {
-    fs::create_dir_all(path.parent().unwrap_or_else(|| Path::new(".")))?;
-    let backup = backup_path(path);
-    for existing in [path, backup.as_path()] {
-        if read_layout_file(existing).is_some_and(|file| file.key != *key) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "EVO layout cache key collision",
-            ));
-        }
-        if read_schema_version(existing, MAX_LAYOUT_BYTES)
-            .is_some_and(|version| version > u64::from(SCHEMA_VERSION))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsupported EVO layout cache version",
-            ));
-        }
-    }
-    let primary_valid = read_layout_file(path)
-        .is_some_and(|file| valid_layout_file(&file, key, &track.name, track.length).is_some());
-    let backup_valid = read_layout_file(&backup)
-        .is_some_and(|file| valid_layout_file(&file, key, &track.name, track.length).is_some());
-    if path.exists() && !primary_valid && backup_valid {
-        fs::remove_file(path)?;
-    }
-    let file = LayoutFile {
-        schema_version: SCHEMA_VERSION,
-        key: key.clone(),
-        track: track.clone(),
-        from_valid_lap,
-    };
-    let bytes = serde_json::to_vec(&file).map_err(io::Error::other)?;
-    if bytes.len() as u64 > MAX_LAYOUT_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "EVO layout cache exceeds size limit",
-        ));
-    }
-    atomic_replace(path, &bytes)
-}
-
-#[cfg(test)]
-fn read_layout_file(path: &Path) -> Option<LayoutFile> {
-    if fs::metadata(path).ok()?.len() > MAX_LAYOUT_BYTES {
-        return None;
-    }
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
-}
-
 fn read_schema_version(path: &Path, max_bytes: u64) -> Option<u64> {
     if fs::metadata(path).ok()?.len() > max_bytes {
         return None;
@@ -1159,41 +1296,6 @@ fn read_schema_version(path: &Path, max_bytes: u64) -> Option<u64> {
         .ok()?
         .get("schemaVersion")?
         .as_u64()
-}
-
-#[cfg(test)]
-fn valid_layout_file(
-    file: &LayoutFile,
-    key: &EvoTrackKey,
-    track_name: &str,
-    track_length_m: f64,
-) -> Option<(Track, bool)> {
-    let geometry_valid = file.schema_version == SCHEMA_VERSION
-        && file.key.is_valid()
-        && file.key == *key
-        && canonical(track_name) == key.track
-        && canonical(&file.track.name) == key.track
-        && file.track.length.is_finite()
-        && (file.track.length - track_length_m).abs() <= 1.0
-        && file.track.x.len() >= 100
-        && file.track.x.len() <= 2_000
-        && file.track.x.len() == file.track.y.len()
-        && file
-            .track
-            .x
-            .iter()
-            .chain(&file.track.y)
-            .all(|value| value.is_finite());
-    geometry_valid.then(|| (file.track.clone(), file.from_valid_lap))
-}
-
-#[cfg(test)]
-fn read_sector_file(path: &Path) -> Option<SectorFile> {
-    if fs::metadata(path).ok()?.len() > MAX_SIDECAR_BYTES {
-        return None;
-    }
-    let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
 }
 
 fn backup_path(path: &Path) -> PathBuf {
@@ -1244,463 +1346,10 @@ fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-#[derive(Clone, Default)]
-struct LapSample {
-    lap_time: f64,
-    pct: f64,
-    absolute_pct: f64,
-    position: (f32, f32),
-    reference_revision: u32,
-}
-
-struct CurrentLap {
-    epoch: u64,
-    reference_revision: u32,
-    closed: bool,
-    lap_counter: u32,
-    track_length_m: f64,
-    started_at_zero: bool,
-    valid: bool,
-    in_pit: bool,
-    all_solo: bool,
-    out_lap: bool,
-    invalid: bool,
-    invalid_reasons: Vec<&'static str>,
-    stagnant_clock: f64,
-    slow_time: f64,
-    last_clock_ms: u32,
-    previous_completed_ms: u32,
-    last_seconds: f64,
-    last_position: Option<(f32, f32)>,
-    last_pct: Option<f64>,
-    unwrapped_pct: f64,
-    samples: Vec<LapSample>,
-}
-
-impl CurrentLap {
-    fn new(sample: &TelemetrySample, out_lap: bool) -> Self {
-        let mut result = Self {
-            epoch: sample.epoch,
-            reference_revision: sample.reference_revision,
-            closed: sample.closed,
-            lap_counter: sample.lap_counter,
-            track_length_m: f64::from(sample.track_length_m),
-            started_at_zero: sample.lap_clock_ms <= 1_000,
-            valid: sample.lap_valid,
-            in_pit: sample.in_pit,
-            all_solo: sample.active_cars == 1,
-            out_lap,
-            invalid: false,
-            invalid_reasons: Vec::new(),
-            stagnant_clock: 0.0,
-            slow_time: 0.0,
-            last_clock_ms: sample.lap_clock_ms,
-            previous_completed_ms: sample.last_lap_ms,
-            last_seconds: sample.seconds,
-            last_position: None,
-            last_pct: None,
-            unwrapped_pct: 0.0,
-            samples: Vec::new(),
-        };
-        result.add_sample(sample, false);
-        result
-    }
-
-    fn mark_invalid(&mut self, reason: &'static str) {
-        self.invalid = true;
-        if !self.invalid_reasons.contains(&reason) {
-            self.invalid_reasons.push(reason);
-        }
-    }
-
-    fn add_sample(&mut self, sample: &TelemetrySample, gap: bool) {
-        if sample.reference_revision == 0
-            || sample.reference_revision != self.reference_revision
-            || sample.closed != self.closed
-        {
-            self.mark_invalid("outline_revision_changed_or_unavailable");
-        }
-        let first = self.samples.is_empty();
-        let dt = sample.seconds - self.last_seconds;
-        if gap || (!first && (!dt.is_finite() || dt <= 0.0 || dt > SAMPLE_GAP_MAX)) {
-            self.mark_invalid("sample_interval_or_queue_gap");
-        }
-        if sample.lap_clock_ms < self.last_clock_ms {
-            self.mark_invalid("lap_clock_moved_backwards");
-        } else if sample.lap_clock_ms == self.last_clock_ms {
-            self.stagnant_clock += dt.max(0.0);
-            if self.stagnant_clock > SAMPLE_GAP_MAX {
-                self.mark_invalid("lap_clock_stalled");
-            }
-        } else {
-            self.stagnant_clock = 0.0;
-        }
-        self.valid &= sample.lap_valid;
-        self.in_pit |= sample.in_pit;
-        self.all_solo &= sample.active_cars == 1;
-        let speed_valid =
-            sample.speed_mps.is_finite() && (0.0..=MAX_SPEED_MPS).contains(&sample.speed_mps);
-        if !speed_valid {
-            self.mark_invalid("invalid_speed");
-        }
-        if !sample.track_length_m.is_finite()
-            || !(100.0..=100_000.0).contains(&sample.track_length_m)
-        {
-            self.mark_invalid("invalid_track_length");
-        }
-        if speed_valid && sample.speed_mps < 1.5 {
-            self.slow_time += dt.max(0.0);
-        } else {
-            self.slow_time = 0.0;
-        }
-        if self.slow_time > 0.75 {
-            self.mark_invalid("stationary_over_750ms");
-        }
-
-        let Some((x, y)) = sample
-            .position
-            .filter(|(x, y)| x.is_finite() && y.is_finite())
-        else {
-            self.mark_invalid("missing_player_position");
-            self.last_clock_ms = sample.lap_clock_ms;
-            self.last_seconds = sample.seconds;
-            self.last_position = None;
-            self.last_pct = None;
-            return;
-        };
-        let Some(pct) = sample.projected_pct.filter(|pct| {
-            pct.is_finite()
-                && if self.closed {
-                    (0.0..1.0).contains(pct)
-                } else {
-                    (0.0..=1.0).contains(pct)
-                }
-        }) else {
-            self.mark_invalid("missing_track_projection");
-            self.last_clock_ms = sample.lap_clock_ms;
-            self.last_seconds = sample.seconds;
-            self.last_position = Some((x, y));
-            self.last_pct = None;
-            return;
-        };
-        if sample
-            .projection_distance_m
-            .is_none_or(|distance| !distance.is_finite() || distance > MAX_PROJECTION_DISTANCE_M)
-        {
-            self.mark_invalid("projection_over_30m_or_unavailable");
-        }
-        if let Some((px, py)) = self.last_position {
-            let moved = (x - px).hypot(y - py);
-            let speed_mps = if speed_valid {
-                f64::from(sample.speed_mps)
-            } else {
-                0.0
-            };
-            let expected = speed_mps * dt.max(0.0) * 3.0 + 15.0;
-            if !moved.is_finite() || f64::from(moved) > expected.max(30.0) || moved > 100.0 {
-                self.mark_invalid("world_position_jump");
-            }
-        }
-
-        let unwrapped;
-        if let Some(previous) = self.last_pct {
-            let delta = pct - previous;
-            if self.closed && delta < -0.5 && previous > 0.8 && pct < 0.2 {
-                self.unwrapped_pct += 1.0 + delta;
-            } else if delta < -0.005 {
-                self.mark_invalid("projected_progress_reversed");
-                self.unwrapped_pct += delta;
-            } else {
-                let speed_mps = if speed_valid {
-                    f64::from(sample.speed_mps)
-                } else {
-                    0.0
-                };
-                let maximum = 0.004
-                    + speed_mps * dt.max(0.0) * 3.0 / f64::from(sample.track_length_m.max(1.0));
-                if delta > maximum.max(0.006) {
-                    self.mark_invalid("projected_progress_jump");
-                }
-                self.unwrapped_pct += delta.max(0.0);
-            }
-            unwrapped = self.unwrapped_pct;
-        } else if self.samples.is_empty() {
-            // Progress is local to this lap. The first projected sample can fall just before
-            // the map's 0/1 seam when EVO publishes its lap counter, so do not seed it with an
-            // absolute track fraction.
-            self.unwrapped_pct = 0.0;
-            unwrapped = 0.0;
-        } else {
-            // Projection may have been unavailable temporarily. The lap is already invalid;
-            // preserve the last continuous progress instead of jumping to an absolute fraction.
-            unwrapped = self.unwrapped_pct;
-        }
-        if unwrapped.is_finite()
-            && (0.0..=1.1).contains(&unwrapped)
-            && self.samples.len() < MAX_LAP_SAMPLES
-        {
-            self.samples.push(LapSample {
-                lap_time: f64::from(sample.lap_clock_ms) / 1_000.0,
-                pct: unwrapped,
-                absolute_pct: pct,
-                position: (x, y),
-                reference_revision: sample.reference_revision,
-            });
-        } else {
-            self.mark_invalid("invalid_progress_or_sample_limit");
-        }
-        self.last_clock_ms = sample.lap_clock_ms;
-        self.last_seconds = sample.seconds;
-        self.last_position = Some((x, y));
-        self.last_pct = Some(pct);
-    }
-
-    fn finish(
-        self,
-        last_lap_ms: u32,
-        completed_at: f64,
-        next_out_lap: bool,
-        finish_gap_valid: bool,
-        finish_position_valid: bool,
-    ) -> TelemetryLap {
-        let full_course_coverage = self
-            .samples
-            .first()
-            .zip(self.samples.last())
-            .is_some_and(|(first, last)| last.pct - first.pct >= 0.9);
-        TelemetryLap {
-            epoch: self.epoch,
-            reference_revision: self.reference_revision,
-            closed: self.closed,
-            track_length_m: self.track_length_m,
-            completed_at,
-            lap_ms: last_lap_ms,
-            started_at_zero: self.started_at_zero,
-            valid: self.valid,
-            in_pit: self.in_pit,
-            all_solo: self.all_solo,
-            out_lap: self.out_lap || next_out_lap,
-            invalid: self.invalid,
-            invalid_reasons: self.invalid_reasons,
-            finish_gap_valid,
-            finish_position_valid,
-            full_course_coverage,
-            samples: self.samples,
-        }
-    }
-}
-
-struct TelemetryLap {
-    epoch: u64,
-    reference_revision: u32,
-    closed: bool,
-    track_length_m: f64,
-    completed_at: f64,
-    lap_ms: u32,
-    started_at_zero: bool,
-    valid: bool,
-    in_pit: bool,
-    all_solo: bool,
-    out_lap: bool,
-    invalid: bool,
-    invalid_reasons: Vec<&'static str>,
-    finish_gap_valid: bool,
-    finish_position_valid: bool,
-    full_course_coverage: bool,
-    samples: Vec<LapSample>,
-}
-
-impl TelemetryLap {
-    fn rejection_reasons(&self) -> Vec<&'static str> {
-        let mut reasons = self.invalid_reasons.clone();
-        if self.lap_ms == 0 {
-            reasons.push("zero_lap_time");
-        }
-        if !self.started_at_zero {
-            reasons.push("lap_did_not_start_near_zero");
-        }
-        if !self.valid {
-            reasons.push("game_marked_lap_invalid");
-        }
-        if self.in_pit {
-            reasons.push("lap_entered_pits");
-        }
-        if !self.all_solo {
-            reasons.push("active_car_count_was_not_one");
-        }
-        if self.out_lap {
-            reasons.push("lap_marked_as_outlap");
-        }
-        if self.invalid && self.invalid_reasons.is_empty() {
-            reasons.push("telemetry_quality_failed_unspecified");
-        }
-        if !self.finish_gap_valid {
-            reasons.push("finish_sample_gap_over_250ms");
-        }
-        if !self.finish_position_valid {
-            reasons.push("finish_line_projection_mismatch");
-        }
-        if !self.full_course_coverage {
-            reasons.push("projected_course_coverage_under_90pct");
-        }
-        if self.samples.len() < 20 {
-            reasons.push("fewer_than_20_progress_samples");
-        }
-        reasons.sort_unstable();
-        reasons.dedup();
-        reasons
-    }
-
-    fn candidate(&self, logged: &LoggedLap) -> Result<Vec<BoundaryAnchor>, String> {
-        let reasons = self.rejection_reasons();
-        if !reasons.is_empty() {
-            return Err(reasons.join(","));
-        }
-        if !(1..=10).contains(&logged.split_ms.len()) {
-            return Err("unsupported_sector_count".into());
-        }
-        let mut elapsed_ms = 0u64;
-        let mut boundaries = Vec::with_capacity(logged.split_ms.len() - 1);
-        for (index, &split_ms) in logged.split_ms[..logged.split_ms.len() - 1]
-            .iter()
-            .enumerate()
-        {
-            if split_ms == 0 {
-                return Err("split_clock_order_or_duration_invalid".into());
-            }
-            elapsed_ms += u64::from(split_ms);
-            if elapsed_ms >= u64::from(self.lap_ms) {
-                return Err("split_clock_order_or_duration_invalid".into());
-            }
-            boundaries.push(
-                anchor_at_lap_time(
-                    &self.samples,
-                    elapsed_ms as f64 / 1_000.0,
-                    self.reference_revision,
-                    self.closed,
-                )
-                .map_err(|reason| format!("split{}_{reason}", index + 1))?,
-            );
-        }
-        let fractions: Vec<_> = boundaries
-            .iter()
-            .map(|anchor| anchor.pct_on_revision)
-            .collect();
-        if !valid_sector_boundaries_for_length(&fractions, self.track_length_m) {
-            return Err("inferred_boundaries_out_of_order_or_too_close".into());
-        }
-        Ok(boundaries)
-    }
-}
-
-fn anchor_at_lap_time(
-    samples: &[LapSample],
-    time: f64,
-    revision: u32,
-    closed: bool,
-) -> Result<BoundaryAnchor, &'static str> {
-    for pair in samples.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        if a.lap_time <= time && time <= b.lap_time {
-            let gap = b.lap_time - a.lap_time;
-            if gap <= 0.0 {
-                return Err("nonincreasing_sample_clock");
-            }
-            if gap > SAMPLE_GAP_MAX {
-                return Err("sample_gap_over_250ms");
-            }
-            if revision == 0 || a.reference_revision != revision || b.reference_revision != revision
-            {
-                return Err("outline_revision_changed_or_unavailable");
-            }
-            let dx = b.position.0 - a.position.0;
-            let dy = b.position.1 - a.position.1;
-            let length = dx.hypot(dy);
-            if !length.is_finite() || length <= f32::EPSILON {
-                return Err("missing_travel_tangent");
-            }
-            let t = (time - a.lap_time) / gap;
-            let delta = if closed {
-                (b.absolute_pct - a.absolute_pct + 0.5).rem_euclid(1.0) - 0.5
-            } else {
-                b.absolute_pct - a.absolute_pct
-            };
-            return Ok(BoundaryAnchor {
-                x_m: a.position.0 + dx * t as f32,
-                y_m: a.position.1 + dy * t as f32,
-                dir_x: dx / length,
-                dir_y: dy / length,
-                pct_on_revision: if closed {
-                    (a.absolute_pct + delta * t).rem_euclid(1.0)
-                } else {
-                    (a.absolute_pct + delta * t).clamp(0.0, 1.0)
-                },
-            });
-        }
-    }
-    Err("split_time_outside_sample_range")
-}
-
-#[cfg(test)]
-fn position_at_lap_time(samples: &[LapSample], time: f64) -> Result<f64, &'static str> {
-    for pair in samples.windows(2) {
-        let (a, b) = (&pair[0], &pair[1]);
-        if a.lap_time <= time && time <= b.lap_time {
-            let gap = b.lap_time - a.lap_time;
-            if gap <= 0.0 {
-                return Err("nonincreasing_sample_clock");
-            }
-            if gap > SAMPLE_GAP_MAX {
-                return Err("sample_gap_over_250ms");
-            }
-            let fraction = (time - a.lap_time) / gap;
-            return Ok(a.pct + (b.pct - a.pct) * fraction);
-        }
-    }
-    Err("split_time_outside_sample_range")
-}
-
-fn cyclic_progress_distance(a: f64, b: f64) -> f64 {
-    let forward = (b - a).rem_euclid(1.0);
-    forward.min(1.0 - forward)
-}
-
-fn finish_position_matches(
-    last_position: Option<(f32, f32)>,
-    next_position: Option<(f32, f32)>,
-    last_pct: Option<f64>,
-    next_pct: Option<f64>,
-    closed: bool,
-) -> bool {
-    last_position
-        .zip(next_position)
-        .zip(last_pct.zip(next_pct))
-        .is_some_and(|(((x1, y1), (x2, y2)), (last_pct, next_pct))| {
-            let moved = f64::from(x2 - x1).hypot(f64::from(y2 - y1));
-            moved <= MAX_FINISH_POSITION_GAP_M
-                && (if closed {
-                    cyclic_progress_distance(last_pct, next_pct)
-                } else {
-                    (last_pct - next_pct).abs()
-                }) <= MAX_FINISH_PROGRESS_GAP
-        })
-}
-
 struct PendingLog {
     epoch: u64,
     received_at: f64,
     lap: LoggedLap,
-}
-
-struct MatchContext<'a> {
-    session: &'a SessionRequest,
-    estimator: Option<&'a mut SectorEstimator>,
-    learned: Option<&'a mut EvoLearnedFile>,
-    track_cache: Option<&'a Path>,
-    fingerprints: &'a mut HashSet<u64>,
-    fingerprint_order: &'a mut VecDeque<u64>,
-    diagnostics: &'a mut DiagnosticLog,
-    current_seconds: f64,
 }
 
 struct DiagnosticLog {
@@ -1847,17 +1496,15 @@ fn worker_loop(
     let mut tailer = LogTailer::new(log_dir);
     let mut parser = SplitParser::default();
     let mut active: Option<SessionRequest> = None;
-    let mut estimator: Option<SectorEstimator> = None;
-    let mut learned: Option<EvoLearnedFile> = None;
+    let mut geometry: Option<GeometryFileV1> = None;
+    let mut native_cache: Option<NativeSectorFileV1> = None;
+    let mut native_tracker = super::native_timing::Tracker::default();
+    let mut native_laps = VecDeque::<super::native_timing::CompletedLap>::new();
     let mut contributing_session: Option<u64> = None;
-    let mut current_lap: Option<CurrentLap> = None;
-    let mut completed = VecDeque::<TelemetryLap>::new();
     let mut pending_logs = VecDeque::<PendingLog>::new();
     let mut pending_open = VecDeque::<(Instant, PendingOpenRun)>::new();
     let mut open_completions = VecDeque::<(Instant, u32)>::new();
-    let mut pending_result: Option<WorkerResult> = None;
-    let mut fingerprints = HashSet::<u64>::new();
-    let mut fingerprint_order = VecDeque::<u64>::new();
+    let mut pending_results = VecDeque::<WorkerResult>::new();
     let mut diagnostics = DiagnosticLog::new(track_cache.as_deref());
     let mut current_seconds = 0.0;
     let mut last_log_poll = Instant::now() - Duration::from_secs(1);
@@ -1865,12 +1512,19 @@ fn worker_loop(
     let mut tail_generation = tailer.generation();
 
     while running.load(Ordering::Acquire) {
-        if let Some(result) = pending_result.take() {
+        while let Some(result) = pending_results.pop_front() {
             match results.try_send(result) {
                 Ok(()) => {}
-                Err(TrySendError::Full(result)) => pending_result = Some(result),
-                Err(TrySendError::Disconnected(_)) => break,
+                Err(TrySendError::Full(result)) => {
+                    pending_results.push_front(result);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return,
             }
+        }
+        if pending_results.len() >= 16 {
+            thread::sleep(Duration::from_millis(10));
+            continue;
         }
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(WorkerMessage::Stop) => break,
@@ -1882,30 +1536,45 @@ fn worker_loop(
                     ));
                 }
                 current_seconds = 0.0;
-                current_lap = None;
-                completed.clear();
+                native_tracker.invalidate();
+                native_laps.clear();
                 pending_logs.clear();
                 pending_open.clear();
                 open_completions.clear();
-                pending_result = None;
                 parser.reset();
                 tailer.seek_to_latest_end();
                 tail_generation = tailer.generation();
                 let same_track = active.as_ref().is_some_and(|old| old.key == request.key);
                 let mut state = if same_track {
-                    learned
+                    geometry
                         .take()
-                        .unwrap_or_else(|| EvoLearnedFile::blank(&request))
+                        .unwrap_or_else(|| GeometryFileV1::blank(&request))
                 } else {
                     track_cache
                         .as_ref()
-                        .and_then(|root| EvoLearnedFile::load(root, &request))
-                        .unwrap_or_else(|| EvoLearnedFile::blank(&request))
+                        .and_then(|root| GeometryFileV1::load_or_migrate(root, &request))
+                        .unwrap_or_else(|| GeometryFileV1::blank(&request))
                 };
-                let mut sector_estimator = SectorEstimator {
-                    observations: state.observations.clone().into(),
-                    quarantined: VecDeque::new(),
-                };
+                if let Some(root) = track_cache.as_ref()
+                    && state.active_outline.is_some()
+                    && !geometry_path(root, &request.key).exists()
+                    && let Err(error) = state.save(root, &request)
+                {
+                    diagnostics.log(format!(
+                        "EVO geometry cache retry failed ({:?})",
+                        error.kind()
+                    ));
+                }
+                if state.native_to_outline.is_none()
+                    && state.refit_mapping()
+                    && let Some(root) = track_cache.as_ref()
+                    && let Err(error) = state.save(root, &request)
+                {
+                    diagnostics.log(format!(
+                        "EVO geometry mapping save failed ({:?})",
+                        error.kind()
+                    ));
+                }
                 if state.outline_valid
                     && let Some(track) = &state.active_outline
                     && track.geometry_revision < u32::MAX - 1
@@ -1932,23 +1601,20 @@ fn worker_loop(
                         proposed_track.y = candidate.points.iter().map(|p| p.1).collect();
                         proposed_track.geometry_revision =
                             track.geometry_revision.saturating_add(1);
-                        if candidates_project_continuously(&state.candidate_pool, &proposed_track)
-                            && let Some(migrated) = sector_estimator.migrate_to(
-                                &proposed_track,
-                                proposed_track.geometry_revision,
-                                request.track_length_m,
-                            )
-                        {
+                        if candidates_project_continuously(
+                            &state.candidate_pool,
+                            &proposed_track.track(),
+                        ) {
                             let mut proposed = state.clone();
                             proposed.active_outline = Some(proposed_track);
-                            proposed.observations = migrated.observations.iter().cloned().collect();
-                            if proposed.valid(&request)
+                            proposed.native_to_outline = None;
+                            proposed.refit_mapping();
+                            if proposed.valid_geometry(&request)
                                 && track_cache
                                     .as_ref()
                                     .is_none_or(|root| proposed.save(root, &request).is_ok())
                             {
                                 state = proposed;
-                                sector_estimator = migrated;
                                 diagnostics.log(format!(
                                     "EVO learner {:016x}: promoted outline",
                                     request.key.hash()
@@ -1961,128 +1627,160 @@ fn worker_loop(
                             }
                         } else {
                             diagnostics.log(format!(
-                                "EVO learner {:016x}: sector anchor migration rejected promotion",
+                                "EVO learner {:016x}: geometric continuity rejected promotion",
                                 request.key.hash()
                             ));
                         }
                     }
                 }
-                let sectors = sector_estimator.confirmed_starts();
-                diagnostics.log(format!(
-                    "EVO sector learner {:016x}: session selection {}",
-                    request.key.hash(),
-                    if sectors.is_some() {
-                        "confirmed"
-                    } else {
-                        "fallback"
-                    }
-                ));
-                let outline = state.active_outline.clone().map(|mut track| {
-                    track.sectors = sectors.clone().unwrap_or_else(|| FALLBACK_SECTORS.to_vec());
-                    (track, state.outline_valid)
-                });
+                let outline = state
+                    .active_outline
+                    .as_ref()
+                    .map(|outline| (outline.track(), state.outline_valid));
                 contributing_session = None;
-                estimator = Some(sector_estimator);
-                learned = Some(state);
+                geometry = Some(state);
+                native_cache = Some(
+                    track_cache
+                        .as_ref()
+                        .and_then(|root| {
+                            NativeSectorFileV1::load_or_initialize(root, &request).ok()
+                        })
+                        .unwrap_or_else(|| NativeSectorFileV1::blank(&request)),
+                );
                 active = Some(request.clone());
                 let result = WorkerResult::SessionLoaded {
                     epoch: request.epoch,
-                    sectors,
                     outline,
+                    native_to_outline: geometry
+                        .as_ref()
+                        .and_then(|file| file.native_to_outline.clone()),
                 };
-                if let Err(TrySendError::Full(result)) = results.try_send(result) {
-                    pending_result = Some(result);
-                }
+                pending_results.push_back(result);
             }
             Ok(WorkerMessage::InvalidateLap { epoch }) => {
                 if active
                     .as_ref()
                     .is_some_and(|session| session.epoch == epoch)
                 {
-                    current_lap = None;
-                    completed.clear();
-                    pending_logs.clear();
+                    native_tracker.invalidate();
                 }
             }
             Ok(WorkerMessage::Sample(sample)) => {
-                current_seconds = sample.seconds;
-                if overflow.swap(false, Ordering::AcqRel)
-                    && let Some(lap) = current_lap.as_mut()
+                if active
+                    .as_ref()
+                    .is_some_and(|session| session.epoch == sample.epoch)
                 {
-                    lap.mark_invalid("worker_sample_queue_overflow");
-                }
-                let Some(session) = active.as_ref() else {
-                    continue;
-                };
-                if sample.epoch != session.epoch {
-                    continue;
-                }
-                if let Some(lap) = current_lap.as_mut() {
-                    let open_clock_completion = !sample.closed
-                        && sample.lap_counter == lap.lap_counter
-                        && lap.last_clock_ms > 5_000
-                        && sample.lap_clock_ms <= 1_000
-                        && sample.last_lap_ms > 0
-                        && sample.last_lap_ms != lap.previous_completed_ms
-                        && sample.last_lap_ms.abs_diff(lap.last_clock_ms) <= MATCH_TOLERANCE_MS;
-                    if sample.lap_counter > lap.lap_counter || open_clock_completion {
-                        let finished = current_lap.take().unwrap();
-                        let previous_lap_was_in_pit = finished.in_pit;
-                        let finish_gap = sample.seconds - finished.last_seconds;
-                        let finish_gap_valid = finish_gap.is_finite()
-                            && finish_gap > 0.0
-                            && finish_gap <= SAMPLE_GAP_MAX;
-                        let finish_position_valid = finish_position_matches(
-                            finished.last_position,
-                            sample.position,
-                            finished.last_pct,
-                            sample.projected_pct,
-                            finished.closed,
+                    current_seconds = sample.seconds;
+                    if overflow.swap(false, Ordering::AcqRel) {
+                        native_tracker.invalidate();
+                        diagnostics.log(
+                            "EVO timing sample queue overflow; no timing data retained".into(),
                         );
-                        if sample.last_lap_ms > 0 {
-                            completed.push_back(finished.finish(
-                                sample.last_lap_ms,
-                                sample.seconds,
-                                false,
-                                finish_gap_valid,
-                                finish_position_valid,
-                            ));
-                        }
-                        while completed.len() > MAX_TELEMETRY_LAPS
-                            || completed.front().is_some_and(|old| {
-                                sample.seconds - old.completed_at > MAX_LAP_HISTORY.as_secs_f64()
-                            })
-                        {
-                            completed.pop_front();
-                        }
-                        current_lap = Some(CurrentLap::new(&sample, previous_lap_was_in_pit));
-                    } else if sample.lap_counter < lap.lap_counter {
-                        current_lap = Some(CurrentLap::new(&sample, true));
-                        completed.clear();
-                        pending_logs.clear();
-                    } else {
-                        lap.add_sample(&sample, false);
                     }
-                } else {
-                    current_lap = Some(CurrentLap::new(&sample, true));
+                    if let Some((origin, completed)) = native_tracker.sample(&sample)
+                        && let (Some(request), Some(cache)) =
+                            (active.as_ref(), native_cache.as_mut())
+                    {
+                        let fingerprint = stable_hash(
+                            format!(
+                                "{}:{}:{}",
+                                request.epoch,
+                                sample.lap_counter,
+                                sample.seconds.to_bits()
+                            )
+                            .as_bytes(),
+                        );
+                        cache.origin_observations.push(OriginObservation {
+                            start_finish_npos: origin,
+                            event_fingerprint: fingerprint,
+                        });
+                        if cache.origin_observations.len() > MAX_OBSERVATIONS {
+                            cache.origin_observations.remove(0);
+                        }
+                        if let Some(lap) = completed {
+                            if let Some(points) =
+                                super::geometry_mapping::downsample(&lap.calibration)
+                                && let Some(state) = geometry.as_mut()
+                            {
+                                let run = GeometryCalibrationRun {
+                                    fingerprint,
+                                    points,
+                                };
+                                let proposal = state.active_outline.as_ref().and_then(|outline| {
+                                    super::geometry_mapping::fit(
+                                        outline,
+                                        std::slice::from_ref(&run),
+                                    )
+                                });
+                                let compatible = match (&state.native_to_outline, &proposal) {
+                                    (Some(old), Some(new)) => old
+                                        .raw_npos_knots
+                                        .iter()
+                                        .zip(&new.raw_npos_knots)
+                                        .all(|(a, b)| cyclic_progress_distance(*a, *b) <= 0.015),
+                                    (Some(_), None) => false,
+                                    _ => true,
+                                };
+                                if compatible
+                                    && !state
+                                        .calibration_runs
+                                        .iter()
+                                        .any(|old| old.fingerprint == fingerprint)
+                                {
+                                    state.calibration_runs.push(run);
+                                    if state.calibration_runs.len() > 4 {
+                                        state.calibration_runs.remove(0);
+                                    }
+                                    let previous = state.native_to_outline.clone();
+                                    state.native_to_outline = None;
+                                    if !state.refit_mapping()
+                                        && previous.as_ref().is_some_and(|map| state.valid_map(map))
+                                    {
+                                        state.native_to_outline = previous;
+                                    }
+                                    if let Some(root) = track_cache.as_ref()
+                                        && let Err(error) = state.save(root, request)
+                                    {
+                                        diagnostics.log(format!(
+                                            "EVO calibration save failed ({:?})",
+                                            error.kind()
+                                        ));
+                                    }
+                                    if let Some(map) = state.native_to_outline.clone() {
+                                        pending_results.push_back(WorkerResult::MappingUpdated {
+                                            epoch: request.epoch,
+                                            revision: map.geometry_revision,
+                                            map,
+                                        });
+                                    }
+                                }
+                            }
+                            native_laps.push_back(lap);
+                            while native_laps.len() > 8 {
+                                native_laps.pop_front();
+                            }
+                        } else {
+                            diagnostics.log(
+                                "EVO native learner: boundary without a clean completed lap".into(),
+                            );
+                        }
+                        if let Some(root) = track_cache.as_ref()
+                            && let Err(error) = cache.save(root, request)
+                        {
+                            diagnostics
+                                .log(format!("EVO native cache save failed ({:?})", error.kind()));
+                        }
+                        if let Some(model) = cache.confirmed_model() {
+                            pending_results.push_back(WorkerResult::NativeModel {
+                                epoch: request.epoch,
+                                model,
+                            });
+                        }
+                    }
                 }
-                try_match_laps(
-                    &mut pending_logs,
-                    &mut completed,
-                    MatchContext {
-                        session,
-                        estimator: estimator.as_mut(),
-                        learned: learned.as_mut(),
-                        track_cache: track_cache.as_deref(),
-                        fingerprints: &mut fingerprints,
-                        fingerprint_order: &mut fingerprint_order,
-                        diagnostics: &mut diagnostics,
-                        current_seconds,
-                    },
-                );
             }
             Ok(WorkerMessage::SaveOutline { key, track, valid }) => {
-                if let (Some(request), Some(state)) = (active.as_ref(), learned.as_mut())
+                if let (Some(request), Some(state)) = (active.as_ref(), geometry.as_mut())
                     && request.key == key
                 {
                     if state.outline_valid && state.active_outline.is_some() {
@@ -2091,13 +1789,23 @@ fn worker_loop(
                     if state
                         .active_outline
                         .as_ref()
-                        .is_some_and(|old| old.geometry_revision != track.geometry_revision)
+                        .map(|old| old.geometry_revision)
+                        != Some(track.geometry_revision)
                     {
-                        state.observations.clear();
-                        estimator = Some(SectorEstimator::default());
+                        state.native_to_outline = None;
                     }
-                    state.active_outline = Some(track);
+                    state.active_outline = Some(GeometryOutline::from(&track));
                     state.outline_valid = valid;
+                    if state.native_to_outline.is_none() {
+                        state.refit_mapping();
+                    }
+                    if let Some(map) = state.native_to_outline.clone() {
+                        pending_results.push_back(WorkerResult::MappingUpdated {
+                            epoch: request.epoch,
+                            revision: map.geometry_revision,
+                            map,
+                        });
+                    }
                     if let Some(root) = track_cache.as_ref()
                         && let Err(error) = state.save(root, request)
                     {
@@ -2114,7 +1822,7 @@ fn worker_loop(
                 source_revision,
                 mut candidate,
             }) => {
-                if let (Some(request), Some(state)) = (active.as_ref(), learned.as_mut())
+                if let (Some(request), Some(state)) = (active.as_ref(), geometry.as_mut())
                     && request.epoch == epoch
                     && candidate.domain == SamplingDomain::MeasuredDistance
                     && candidate.topology == request.key.topology()
@@ -2217,13 +1925,6 @@ fn worker_loop(
                                     "EVO sector learner: parsed complete log lap {} ms",
                                     lap.lap_ms
                                 ));
-                                if fingerprints.contains(&lap.fingerprint) {
-                                    diagnostics.log(format!(
-                                        "EVO sector learner: ignored duplicate log lap {} ms",
-                                        lap.lap_ms
-                                    ));
-                                    continue;
-                                }
                                 pending_logs.push_back(PendingLog {
                                     epoch: session.epoch,
                                     received_at: current_seconds,
@@ -2249,21 +1950,102 @@ fn worker_loop(
                     }
                 }
             }
-            if let Some(session) = active.as_ref() {
-                try_match_laps(
-                    &mut pending_logs,
-                    &mut completed,
-                    MatchContext {
-                        session,
-                        estimator: estimator.as_mut(),
-                        learned: learned.as_mut(),
-                        track_cache: track_cache.as_deref(),
-                        fingerprints: &mut fingerprints,
-                        fingerprint_order: &mut fingerprint_order,
-                        diagnostics: &mut diagnostics,
-                        current_seconds,
-                    },
-                );
+        }
+        if let (Some(request), Some(cache)) = (active.as_ref(), native_cache.as_mut()) {
+            let pending_count = pending_logs.len();
+            for _ in 0..pending_count {
+                let Some(pending) = pending_logs.pop_front() else {
+                    break;
+                };
+                if pending.epoch != request.epoch
+                    || current_seconds - pending.received_at > 40.0 * 60.0
+                {
+                    continue;
+                }
+                let candidates: Vec<_> = native_laps
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, lap)| {
+                        lap.lap_ms.abs_diff(pending.lap.lap_ms) <= MATCH_TOLERANCE_MS
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if candidates.is_empty() {
+                    pending_logs.push_back(pending);
+                    continue;
+                }
+                if candidates.len() != 1 {
+                    continue;
+                }
+                let lap = native_laps.remove(candidates[0]).unwrap();
+                if pending_logs
+                    .iter()
+                    .any(|other| other.lap.lap_ms.abs_diff(lap.lap_ms) <= MATCH_TOLERANCE_MS)
+                {
+                    pending_logs
+                        .retain(|other| other.lap.lap_ms.abs_diff(lap.lap_ms) > MATCH_TOLERANCE_MS);
+                    diagnostics
+                        .log("EVO native learner: ambiguous log candidates discarded".into());
+                    continue;
+                }
+                if !lap.solo
+                    || cache
+                        .sector_observations
+                        .iter()
+                        .any(|item| item.fingerprint == pending.lap.fingerprint)
+                {
+                    continue;
+                }
+                diagnostics.log(format!(
+                    "EVO native learner: matched player lap {}",
+                    lap.counter
+                ));
+                let sector_sum: u64 = pending
+                    .lap
+                    .split_ms
+                    .iter()
+                    .map(|&value| u64::from(value))
+                    .sum();
+                if pending.lap.lap_ms == lap.lap_ms && sector_sum == u64::from(lap.lap_ms) {
+                    pending_results.push_back(WorkerResult::OfficialLap(
+                        crate::input::OfficialLapResult {
+                            epoch: request.epoch,
+                            completed_laps: lap.counter,
+                            lap_ms: pending.lap.lap_ms,
+                            sector_ms: pending.lap.split_ms.clone(),
+                            fingerprint: pending.lap.fingerprint,
+                        },
+                    ));
+                }
+                if let Some(boundaries) = super::native_timing::split_positions(
+                    &lap.samples,
+                    lap.origin,
+                    &pending.lap.split_ms,
+                    request.track_length_m,
+                ) {
+                    cache.sector_observations.push(NativeSectorObservation {
+                        start_finish_npos: lap.origin,
+                        split_end_npos: boundaries,
+                        fingerprint: pending.lap.fingerprint,
+                    });
+                    if cache.sector_observations.len() > MAX_OBSERVATIONS {
+                        cache.sector_observations.remove(0);
+                    }
+                    if let Some(root) = track_cache.as_ref()
+                        && let Err(error) = cache.save(root, request)
+                    {
+                        diagnostics.log(format!(
+                            "EVO native sector save failed ({:?})",
+                            error.kind()
+                        ));
+                    }
+                    if let Some(model) = cache.confirmed_model() {
+                        pending_results.push_back(WorkerResult::NativeModel {
+                            epoch: request.epoch,
+                            model,
+                        });
+                    }
+                }
             }
         }
         while pending_open
@@ -2278,8 +2060,7 @@ fn worker_loop(
         {
             open_completions.pop_front();
         }
-        if let (Some(request), Some(state), Some(sector_estimator)) =
-            (active.as_ref(), learned.as_mut(), estimator.as_mut())
+        if let (Some(request), Some(state)) = (active.as_ref(), geometry.as_mut())
             && let Some((_, run)) = pending_open.front()
             && let Some((index, _)) = open_completions
                 .iter()
@@ -2295,7 +2076,6 @@ fn worker_loop(
                 .map_or(0, |track| track.geometry_revision);
             if run.source_revision == current_revision {
                 let mut proposed = state.clone();
-                let mut next_estimator = sector_estimator.clone();
                 let mut new_contributing_session = None;
                 let bootstrap =
                     proposed.active_outline.is_none() || (!proposed.outline_valid && run.valid);
@@ -2303,10 +2083,10 @@ fn worker_loop(
                     let mut track = run.track.clone();
                     track.geometry_revision = current_revision.saturating_add(1);
                     track.sectors = FALLBACK_SECTORS.to_vec();
-                    proposed.active_outline = Some(track);
+                    proposed.active_outline = Some(GeometryOutline::from(&track));
+                    proposed.native_to_outline = None;
                     proposed.outline_valid = run.valid;
-                    proposed.observations.clear();
-                    next_estimator = SectorEstimator::default();
+                    proposed.refit_mapping();
                 }
                 if run.valid {
                     let session_id = contributing_session.unwrap_or(proposed.next_session_id);
@@ -2330,29 +2110,24 @@ fn worker_loop(
                         proposed.next_session_id = session_id.saturating_add(1);
                     }
                 }
-                if proposed.valid(request)
+                if proposed.valid_geometry(request)
                     && track_cache
                         .as_ref()
                         .is_none_or(|root| proposed.save(root, request).is_ok())
                 {
                     *state = proposed;
-                    *sector_estimator = next_estimator;
                     if new_contributing_session.is_some() {
                         contributing_session = new_contributing_session;
                     }
-                    if bootstrap && let Some(track) = state.active_outline.clone() {
-                        current_lap = None;
-                        completed.clear();
+                    if bootstrap && let Some(outline) = state.active_outline.as_ref() {
                         pending_logs.clear();
                         let result = WorkerResult::OpenBootstrap {
                             epoch: run.epoch,
                             source_revision: run.source_revision,
-                            track,
+                            track: outline.track(),
                             valid: run.valid,
                         };
-                        if let Err(TrySendError::Full(result)) = results.try_send(result) {
-                            pending_result = Some(result);
-                        }
+                        pending_results.push_back(result);
                     }
                     diagnostics.log(format!(
                         "EVO learner {:016x}: matched open timing event",
@@ -2367,189 +2142,6 @@ fn worker_loop(
             "EVO sector learner: worker stopped with {} pending parsed log laps",
             pending_logs.len()
         ));
-    }
-}
-
-fn nearest_telemetry_candidate(candidates: &[(usize, u32)]) -> Option<(usize, u32)> {
-    candidates
-        .iter()
-        .copied()
-        .min_by_key(|(index, difference)| (*difference, *index))
-}
-
-fn try_match_laps(
-    pending_logs: &mut VecDeque<PendingLog>,
-    completed: &mut VecDeque<TelemetryLap>,
-    context: MatchContext<'_>,
-) {
-    let MatchContext {
-        session,
-        estimator,
-        mut learned,
-        track_cache,
-        fingerprints,
-        fingerprint_order,
-        diagnostics,
-        current_seconds,
-    } = context;
-    let Some(estimator) = estimator else {
-        return;
-    };
-    while let Some(pending) = pending_logs.front() {
-        if pending.epoch != session.epoch {
-            diagnostics.log(format!(
-                "EVO sector learner {:016x}: discarded stale parsed log lap {} ms",
-                session.key.hash(),
-                pending.lap.lap_ms
-            ));
-            pending_logs.pop_front();
-            continue;
-        }
-        let candidates: Vec<_> = completed
-            .iter()
-            .enumerate()
-            .filter(|(_, lap)| {
-                lap.epoch == pending.epoch
-                    && lap.lap_ms.abs_diff(pending.lap.lap_ms) <= MATCH_TOLERANCE_MS
-            })
-            .map(|(index, lap)| (index, lap.lap_ms.abs_diff(pending.lap.lap_ms)))
-            .collect();
-        if candidates.is_empty() {
-            let too_old = current_seconds - pending.received_at > MAX_LAP_HISTORY.as_secs_f64();
-            if too_old {
-                diagnostics.log(format!(
-                    "EVO sector learner {:016x}: no telemetry match for log lap {} ms",
-                    session.key.hash(),
-                    pending.lap.lap_ms
-                ));
-                pending_logs.pop_front();
-            } else {
-                break;
-            }
-            continue;
-        }
-        // The game log and telemetry queues are chronological. When adjacent lap times are
-        // within the broad safety tolerance, choose the closest duration; equal-distance ties
-        // stay with the older telemetry lap, preserving that order.
-        let (index, difference) = nearest_telemetry_candidate(&candidates).unwrap();
-        if candidates.len() > 1 {
-            diagnostics.log(format!(
-                "EVO sector learner {:016x}: selected nearest telemetry lap for log lap {} ms ({} candidates, {} ms difference)",
-                session.key.hash(),
-                pending.lap.lap_ms,
-                candidates.len(),
-                difference
-            ));
-        }
-        let lap = completed.remove(index).unwrap();
-        let pending = pending_logs.pop_front().unwrap();
-        if fingerprints.contains(&pending.lap.fingerprint) {
-            diagnostics.log(format!(
-                "EVO sector learner {:016x}: ignored duplicate matched lap {} ms",
-                session.key.hash(),
-                pending.lap.lap_ms
-            ));
-            continue;
-        }
-        let logged_lap_ms = pending.lap.lap_ms;
-        let boundaries = match lap.candidate(&pending.lap) {
-            Ok(boundaries) => boundaries,
-            Err(reason) => {
-                diagnostics.log(format!(
-                    "EVO sector learner {:016x}: rejected matched lap {} ms ({reason})",
-                    session.key.hash(),
-                    logged_lap_ms
-                ));
-                remember_fingerprint(pending.lap.fingerprint, fingerprints, fingerprint_order);
-                continue;
-            }
-        };
-        let was_confirmed = estimator.confirmed_starts().is_some();
-        match estimator.observe_anchors(
-            boundaries.clone(),
-            lap.reference_revision,
-            pending.lap.fingerprint,
-        ) {
-            ObserveResult::Accepted => {}
-            ObserveResult::Duplicate | ObserveResult::Invalid => {
-                diagnostics.report_once(
-                    "candidate-reject",
-                    "EVO sector learner: ignored a duplicate or invalid sector candidate".into(),
-                );
-                continue;
-            }
-            ObserveResult::Quarantined { new_cluster } => {
-                if new_cluster {
-                    diagnostics.report_once(
-                        "geometry-shift",
-                        format!(
-                            "EVO sector learner {:016x}: consistent candidates differ from the confirmed map; quarantined for track/layout review",
-                            session.key.hash()
-                        ),
-                    );
-                } else {
-                    diagnostics.report_once(
-                        "candidate-reject",
-                        "EVO sector learner: ignored an outlying sector candidate".into(),
-                    );
-                }
-                continue;
-            }
-        }
-        remember_fingerprint(pending.lap.fingerprint, fingerprints, fingerprint_order);
-        let (status, starts) = estimator.status_and_starts();
-        diagnostics.log(format!(
-            "EVO sector learner {:016x}: accepted lap {} ms with {} sectors; {} stored, {}",
-            session.key.hash(),
-            logged_lap_ms,
-            boundaries.len() + 1,
-            estimator.observations.len(),
-            if status == Status::Confirmed {
-                "confirmed"
-            } else {
-                "provisional"
-            }
-        ));
-        if !was_confirmed && status == Status::Confirmed {
-            diagnostics.report_once(
-                "promotion",
-                format!(
-                    "EVO sector learner {:016x}: sector map confirmed with {} sectors",
-                    session.key.hash(),
-                    starts.len()
-                ),
-            );
-        }
-        if let Some(state) = learned.as_deref_mut() {
-            let previous = state.observations.clone();
-            state.observations = estimator.observations.iter().cloned().collect();
-            if !state.valid(session) {
-                state.observations = previous.clone();
-                estimator.observations = previous.into();
-                diagnostics.log(format!(
-                    "EVO learner {:016x}: sector anchor validation rejected observation",
-                    session.key.hash()
-                ));
-            } else if let Some(root) = track_cache
-                && let Err(error) = state.save(root, session)
-            {
-                diagnostics.log(format!(
-                    "EVO learner {:016x}: sector save failed ({:?})",
-                    session.key.hash(),
-                    error.kind()
-                ));
-            }
-        }
-    }
-}
-
-fn remember_fingerprint(value: u64, fingerprints: &mut HashSet<u64>, order: &mut VecDeque<u64>) {
-    fingerprints.insert(value);
-    order.push_back(value);
-    while order.len() > MAX_OBSERVATIONS {
-        if let Some(old) = order.pop_front() {
-            fingerprints.remove(&old);
-        }
     }
 }
 
@@ -2571,6 +2163,732 @@ mod tests {
 
     fn key() -> EvoTrackKey {
         EvoTrackKey::new("Red Bull Ring", "GP", 4318.0).unwrap()
+    }
+
+    #[test]
+    fn geometry_migration_ignores_corrupt_legacy_sector_data() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let radius = request.track_length_m / std::f64::consts::TAU;
+        let outline = Track {
+            name: request.track_name.clone(),
+            length: request.track_length_m,
+            x: (0..1000)
+                .map(|i| (i as f64 * std::f64::consts::TAU / 1000.0).cos() as f32 * radius as f32)
+                .collect(),
+            y: (0..1000)
+                .map(|i| (i as f64 * std::f64::consts::TAU / 1000.0).sin() as f32 * radius as f32)
+                .collect(),
+            sectors: FALLBACK_SECTORS.to_vec(),
+            geometry_revision: 7,
+            ..Track::default()
+        };
+        let mut candidate_pool = CandidateHistory::default();
+        assert!(
+            candidate_pool.observe(OutlineCandidate {
+                track_key: request.key.outline_key(),
+                topology: RouteTopology::Closed,
+                domain: SamplingDomain::MeasuredDistance,
+                valid: true,
+                session_id: 1,
+                points: outline
+                    .x
+                    .iter()
+                    .copied()
+                    .zip(outline.y.iter().copied())
+                    .collect(),
+            })
+        );
+        let mut value = serde_json::json!({
+            "schemaVersion": LEARNED_SCHEMA_VERSION,
+            "key": request.key.clone(),
+            "trackLengthM": request.track_length_m,
+            "topology": request.key.topology(),
+            "samplingDomain": SamplingDomain::MeasuredDistance,
+            "activeOutline": outline,
+            "outlineValid": true,
+            "nextSessionId": 2,
+            "candidatePool": candidate_pool,
+        });
+        value["observations"] = serde_json::json!([{ "anchors": "corrupt" }]);
+        value["activeOutline"]["sectors"] = serde_json::json!("obsolete and corrupt");
+        let bytes = serde_json::to_vec(&value).unwrap();
+        let path = learned_path(&dir, &request.key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::write(backup_path(&path), &bytes).unwrap();
+
+        let geometry = GeometryFileV1::load_or_migrate(&dir, &request).unwrap();
+        assert_eq!(
+            geometry.active_outline.as_ref().unwrap().geometry_revision,
+            7
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        assert_eq!(fs::read(backup_path(&path)).unwrap(), bytes);
+        assert!(geometry_path(&dir, &request.key).exists());
+        let new_geometry: serde_json::Value =
+            serde_json::from_slice(&fs::read(geometry_path(&dir, &request.key)).unwrap()).unwrap();
+        assert!(new_geometry.get("observations").is_none());
+        assert!(new_geometry["activeOutline"].get("sectors").is_none());
+        assert!(geometry.calibration_runs.is_empty());
+        assert!(geometry.native_to_outline.is_none());
+        assert_eq!(geometry.candidate_pool.session_count(), 1);
+        assert_eq!(geometry.next_session_id, 2);
+        let sectors = native_sector_path(&dir, &request.key);
+        fs::create_dir_all(sectors.parent().unwrap()).unwrap();
+        fs::write(&sectors, b"broken").unwrap();
+        fs::write(backup_path(&sectors), b"also broken").unwrap();
+        let mut worker = EvoLearningWorker::spawn(dir.join("logs"), Some(dir.clone()));
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Ok(result) = worker.try_result() {
+                break result;
+            }
+            assert!(Instant::now() < deadline, "worker selection timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(
+            matches!(result, WorkerResult::SessionLoaded { outline: Some((track, true)), .. } if track.geometry_revision == 7)
+        );
+        worker.join();
+        let mut existing = GeometryFileV1::load_or_migrate(&dir, &request).unwrap();
+        existing.active_outline.as_mut().unwrap().geometry_revision = 6;
+        existing.save(&dir, &request).unwrap();
+        assert_eq!(
+            GeometryFileV1::load_or_migrate(&dir, &request)
+                .unwrap()
+                .active_outline
+                .unwrap()
+                .geometry_revision,
+            6
+        );
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        let failure_root = dir.join("write-failure");
+        let old_path = learned_path(&failure_root, &request.key);
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, &bytes).unwrap();
+        fs::write(failure_root.join("geometry"), b"not a directory").unwrap();
+        let in_memory = GeometryFileV1::load_or_migrate(&failure_root, &request).unwrap();
+        assert_eq!(in_memory.active_outline.unwrap().geometry_revision, 7);
+        assert_eq!(fs::read(old_path).unwrap(), bytes);
+        let mut worker =
+            EvoLearningWorker::spawn(failure_root.join("logs"), Some(failure_root.clone()));
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while worker.try_result().is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fs::remove_file(failure_root.join("geometry")).unwrap();
+        let mut next_request = request.clone();
+        next_request.epoch += 1;
+        worker.start_session(next_request);
+        while worker.try_result().is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        worker.join();
+        assert!(geometry_path(&failure_root, &request.key).exists());
+        let protected_root = dir.join("future-schema");
+        let old_path = learned_path(&protected_root, &request.key);
+        fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        fs::write(&old_path, &bytes).unwrap();
+        let future_path = geometry_path(&protected_root, &request.key);
+        fs::create_dir_all(future_path.parent().unwrap()).unwrap();
+        let future = br#"{"schemaVersion":99}"#;
+        fs::write(&future_path, future).unwrap();
+        assert!(GeometryFileV1::load_or_migrate(&protected_root, &request).is_none());
+        assert_eq!(fs::read(&future_path).unwrap(), future);
+        assert_eq!(fs::read(old_path).unwrap(), bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn geometry_cache_drops_bad_calibration_without_losing_outline() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let radius = request.track_length_m / std::f64::consts::TAU;
+        let mut file = GeometryFileV1::blank(&request);
+        file.active_outline = Some(GeometryOutline::from(&Track {
+            name: request.track_name.clone(),
+            length: request.track_length_m,
+            x: (0..1000)
+                .map(|i| (i as f64 * std::f64::consts::TAU / 1000.0).cos() as f32 * radius as f32)
+                .collect(),
+            y: (0..1000)
+                .map(|i| (i as f64 * std::f64::consts::TAU / 1000.0).sin() as f32 * radius as f32)
+                .collect(),
+            sectors: FALLBACK_SECTORS.to_vec(),
+            geometry_revision: 2,
+            ..Track::default()
+        }));
+        file.outline_valid = true;
+        file.calibration_runs.push(GeometryCalibrationRun {
+            fingerprint: 10,
+            points: (0..256)
+                .map(|i| CalibrationPair {
+                    raw_npos: i as f64 / 256.0,
+                    x_m: (radius * ((0.19 + i as f64 / 256.0) * std::f64::consts::TAU).cos())
+                        as f32,
+                    y_m: (radius * ((0.19 + i as f64 / 256.0) * std::f64::consts::TAU).sin())
+                        as f32,
+                })
+                .collect(),
+        });
+        file.native_to_outline = Some(NativeToOutlineMap {
+            coordinate_domain: NATIVE_DOMAIN.into(),
+            geometry_revision: 2,
+            raw_npos_knots: (0..256)
+                .map(|i| (0.19 + i as f64 / 256.0).rem_euclid(1.0))
+                .collect(),
+            source_fingerprints: vec![10],
+        });
+        file.save(&dir, &request).unwrap();
+        let path = geometry_path(&dir, &request.key);
+        assert!(
+            GeometryFileV1::load_or_migrate(&dir, &request)
+                .unwrap()
+                .native_to_outline
+                .is_some()
+        );
+        let mut worker = EvoLearningWorker::spawn(dir.join("logs"), Some(dir.clone()));
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Ok(result) = worker.try_result() {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(
+            result,
+            WorkerResult::SessionLoaded {
+                native_to_outline: Some(_),
+                ..
+            }
+        ));
+        worker.join();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let mut bad_run = value["calibrationRuns"][0].clone();
+        bad_run["points"][0]["rawNpos"] = serde_json::json!(2.0);
+        value["calibrationRuns"]
+            .as_array_mut()
+            .unwrap()
+            .push(bad_run);
+        value["nativeToOutline"]["geometryRevision"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let stale = GeometryFileV1::load_or_migrate(&dir, &request).unwrap();
+        assert!(stale.native_to_outline.is_none());
+        assert_eq!(stale.calibration_runs.len(), 1);
+        let mut worker = EvoLearningWorker::spawn(dir.join("logs"), Some(dir.clone()));
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Ok(result) = worker.try_result() {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        match result {
+            WorkerResult::SessionLoaded {
+                native_to_outline: Some(map),
+                outline: Some((track, true)),
+                ..
+            } => {
+                assert_eq!(track.geometry_revision, 2);
+                assert!((map.raw_npos_knots[0] - 0.19).abs() < 0.002);
+            }
+            _ => panic!("expected refitted mapper and intact outline"),
+        }
+        worker.join();
+        value["calibrationRuns"] = serde_json::json!([{ "points": "bad" }]);
+        value["nativeToOutline"] = serde_json::json!({ "rawNposKnots": "bad" });
+        fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        let recovered = GeometryFileV1::load_or_migrate(&dir, &request).unwrap();
+        assert_eq!(recovered.active_outline.unwrap().geometry_revision, 2);
+        assert!(recovered.calibration_runs.is_empty());
+        assert!(recovered.native_to_outline.is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cache_is_independent_and_protects_future_schema() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let mut file = NativeSectorFileV1::blank(&request);
+        file.origin_observations.push(OriginObservation {
+            start_finish_npos: 0.023,
+            event_fingerprint: 1,
+        });
+        file.sector_observations.push(NativeSectorObservation {
+            start_finish_npos: 0.023,
+            split_end_npos: vec![0.35, 0.68],
+            fingerprint: 2,
+        });
+        file.save(&dir, &request).unwrap();
+        let loaded = NativeSectorFileV1::load(&dir, &request).unwrap();
+        assert_eq!(loaded.sector_observations.len(), 1);
+        assert!(!geometry_path(&dir, &request.key).exists());
+        let path = native_sector_path(&dir, &request.key);
+        let newer = br#"{"schemaVersion":99}"#;
+        fs::write(&path, newer).unwrap();
+        assert!(file.save(&dir, &request).is_err());
+        assert_eq!(fs::read(&path).unwrap(), newer);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cache_recovers_backup_without_replacing_a_future_primary() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let mut file = NativeSectorFileV1::blank(&request);
+        file.origin_observations.push(OriginObservation {
+            start_finish_npos: 0.023,
+            event_fingerprint: 1,
+        });
+        file.save(&dir, &request).unwrap();
+        file.save(&dir, &request).unwrap();
+        let path = native_sector_path(&dir, &request.key);
+        let backup = backup_path(&path);
+        let backup_bytes = fs::read(&backup).unwrap();
+        fs::write(&path, b"corrupt").unwrap();
+        assert_eq!(
+            NativeSectorFileV1::load(&dir, &request)
+                .unwrap()
+                .origin_observations
+                .len(),
+            1
+        );
+        file.save(&dir, &request).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), backup_bytes);
+        let future = br#"{"schemaVersion":99}"#;
+        fs::write(&path, future).unwrap();
+        assert_eq!(
+            NativeSectorFileV1::load_or_initialize(&dir, &request)
+                .unwrap()
+                .origin_observations
+                .len(),
+            1
+        );
+        assert!(file.save(&dir, &request).is_err());
+        assert_eq!(fs::read(&path).unwrap(), future);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cache_archives_v2_without_overwriting_existing_archive() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let file = NativeSectorFileV1::blank(&request);
+        let path = native_sector_path(&dir, &request.key);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let previous = path.with_file_name(format!("{:016x}.legacy-v2.json", request.key.hash()));
+        fs::write(&previous, b"existing").unwrap();
+        let legacy = br#"{"schemaVersion":2,"old":true}"#;
+        fs::write(&path, legacy).unwrap();
+        file.save(&dir, &request).unwrap();
+        assert_eq!(fs::read(&previous).unwrap(), b"existing");
+        let second = path.with_file_name(format!("{:016x}.legacy-v2.1.json", request.key.hash()));
+        assert_eq!(fs::read(second).unwrap(), legacy);
+        assert!(NativeSectorFileV1::load(&dir, &request).is_some());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn independent_cache_key_collisions_are_rejected_without_overwriting_data() {
+        let dir = temporary_dir();
+        let wanted = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let other = SessionRequest {
+            epoch: 1,
+            key: EvoTrackKey::new("Other", "GP", 4318.0).unwrap(),
+            track_name: "Other".into(),
+            track_length_m: 4318.0,
+        };
+        let geometry_path = geometry_path(&dir, &wanted.key);
+        let sector_path = native_sector_path(&dir, &wanted.key);
+        fs::create_dir_all(geometry_path.parent().unwrap()).unwrap();
+        fs::create_dir_all(sector_path.parent().unwrap()).unwrap();
+        let geometry_bytes = serde_json::to_vec(&GeometryFileV1::blank(&other)).unwrap();
+        let sector_bytes = serde_json::to_vec(&NativeSectorFileV1::blank(&other)).unwrap();
+        fs::write(&geometry_path, &geometry_bytes).unwrap();
+        fs::write(&sector_path, &sector_bytes).unwrap();
+        assert!(GeometryFileV1::load_or_migrate(&dir, &wanted).is_none());
+        assert!(NativeSectorFileV1::load(&dir, &wanted).is_none());
+        assert!(GeometryFileV1::blank(&wanted).save(&dir, &wanted).is_err());
+        assert!(
+            NativeSectorFileV1::blank(&wanted)
+                .save(&dir, &wanted)
+                .is_err()
+        );
+        assert_eq!(fs::read(geometry_path).unwrap(), geometry_bytes);
+        assert_eq!(fs::read(sector_path).unwrap(), sector_bytes);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn geometry_backup_recovers_and_unknown_primary_is_never_overwritten() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let file = GeometryFileV1::blank(&request);
+        file.save(&dir, &request).unwrap();
+        file.save(&dir, &request).unwrap();
+        let path = geometry_path(&dir, &request.key);
+        let backup = backup_path(&path);
+        let backup_bytes = fs::read(&backup).unwrap();
+        fs::write(&path, b"broken").unwrap();
+        assert!(GeometryFileV1::load_or_migrate(&dir, &request).is_some());
+        file.save(&dir, &request).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), backup_bytes);
+        let future = br#"{"schemaVersion":99}"#;
+        fs::write(&path, future).unwrap();
+        assert!(GeometryFileV1::load_or_migrate(&dir, &request).is_some());
+        assert!(file.save(&dir, &request).is_err());
+        assert_eq!(fs::read(&path).unwrap(), future);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn native_cache_reconstructs_model_without_geometry_and_rejects_outliers() {
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let mut file = NativeSectorFileV1::blank(&request);
+        for (id, origin) in [0.999, 0.001, 0.0].into_iter().enumerate() {
+            file.origin_observations.push(OriginObservation {
+                start_finish_npos: origin,
+                event_fingerprint: id as u64,
+            });
+            file.sector_observations.push(NativeSectorObservation {
+                start_finish_npos: origin,
+                split_end_npos: vec![(origin + 0.32) % 1.0, (origin + 0.68) % 1.0],
+                fingerprint: id as u64,
+            });
+        }
+        file.sector_observations.push(NativeSectorObservation {
+            start_finish_npos: 0.2,
+            split_end_npos: vec![0.5, 0.8],
+            fingerprint: 9,
+        });
+        let model = file.confirmed_model().unwrap();
+        assert!(cyclic_progress_distance(model.origin, 0.0) < 0.001);
+        assert!((model.starts[1] - 0.32).abs() < 0.002);
+        assert!((model.starts[2] - 0.68).abs() < 0.002);
+        assert_eq!(model.raw_boundaries.len(), 2);
+        let dir = temporary_dir();
+        file.save(&dir, &request).unwrap();
+        let mut worker = EvoLearningWorker::spawn(dir.join("logs"), Some(dir.clone()));
+        worker.start_session(request);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Ok(result) = worker.try_result() {
+                break result;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(matches!(
+            result,
+            WorkerResult::SessionLoaded { outline: None, .. }
+        ));
+        worker.join();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cached_origin_confirms_independently_without_sector_observations() {
+        let request = SessionRequest {
+            epoch: 1,
+            key: key(),
+            track_name: "Red Bull Ring".into(),
+            track_length_m: 4318.0,
+        };
+        let mut file = NativeSectorFileV1::blank(&request);
+        for (fingerprint, origin) in [0.999, 0.0, 0.001].into_iter().enumerate() {
+            file.origin_observations.push(OriginObservation {
+                start_finish_npos: origin,
+                event_fingerprint: fingerprint as u64,
+            });
+        }
+        let model = file.confirmed_model().unwrap();
+        assert!(cyclic_progress_distance(model.origin, 0.0) < 0.001);
+        assert!(!model.sector_model_confirmed);
+        assert!(model.raw_boundaries.is_empty());
+    }
+
+    #[test]
+    fn worker_retains_session_results_when_result_channel_is_full() {
+        let dir = temporary_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let mut worker = EvoLearningWorker::spawn(dir.join("logs"), None);
+        for epoch in 1..=12 {
+            worker.start_session(SessionRequest {
+                epoch,
+                key: key(),
+                track_name: "Red Bull Ring".into(),
+                track_length_m: 4318.0,
+            });
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut seen = Vec::new();
+        while seen.len() < 12 && Instant::now() < deadline {
+            if let Ok(WorkerResult::SessionLoaded { epoch, .. }) = worker.try_result() {
+                seen.push(epoch);
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert_eq!(seen, (1..=12).collect::<Vec<_>>());
+        worker.join();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_learns_solo_native_splits_without_an_outline() {
+        let dir = temporary_dir();
+        let logs = dir.join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let log = logs.join("log-native.txt");
+        fs::write(&log, b"start\n").unwrap();
+        let request = SessionRequest {
+            epoch: 1,
+            key: EvoTrackKey::new("Test", "GP", 4000.0).unwrap(),
+            track_name: "Test".into(),
+            track_length_m: 4000.0,
+        };
+        let mut worker = EvoLearningWorker::spawn(logs, Some(dir.join("cache")));
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while worker.try_result().is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let send = |seconds: f64, clock: u32, counter: u32, raw: f64| {
+            let mut sample = telemetry_sample(seconds, clock, raw, 100.0);
+            sample.epoch = 1;
+            sample.closed = true;
+            sample.native_npos = raw;
+            sample.lap_counter = counter;
+            sample.last_lap_ms = 40_000;
+            sample.track_length_m = 4000.0;
+            sample.position = None;
+            sample.active_cars = 1;
+            sample.in_pit = false;
+            sample.lap_valid = true;
+            worker.sample(sample);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        send(0.0, 39_900, 0, 0.0205);
+        send(0.1, 0, 1, 0.023);
+        for lap in 1..=3u32 {
+            for step in 1..400u32 {
+                send(
+                    0.1 + f64::from(lap - 1) * 40.0 + f64::from(step) * 0.1,
+                    step * 100,
+                    lap,
+                    (0.023 + f64::from(step) / 400.0).rem_euclid(1.0),
+                );
+            }
+            send(0.1 + f64::from(lap) * 40.0, 0, lap + 1, 0.023);
+            if lap == 3 {
+                worker.invalidate_lap(request.epoch);
+            }
+            let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+            if lap == 1 {
+                writeln!(
+                    file,
+                    "[14:00:01.000] On Split start false end false id 0 splittime 16000"
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    "[14:00:02.000] On Split start false end false id 1 splittime 17000"
+                )
+                .unwrap();
+                writeln!(
+                    file,
+                    "[14:00:03.000] On Split start true end true id 2 splittime 17000"
+                )
+                .unwrap();
+                writeln!(file, "[14:00:03.000] On Split end with all splits, id 2").unwrap();
+                writeln!(file, "[14:00:03.000] New lap carId test: 00:50.000").unwrap();
+            }
+            writeln!(
+                file,
+                "[{lap:02}:00] On Split start false end false id 0 splittime 12000"
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "[{lap:02}:01] On Split start false end false id 1 splittime 14000"
+            )
+            .unwrap();
+            writeln!(
+                file,
+                "[{lap:02}:02] On Split start true end true id 2 splittime 14000"
+            )
+            .unwrap();
+            writeln!(file, "[{lap:02}:02] On Split end with all splits, id 2").unwrap();
+            writeln!(file, "[14:{lap:02}:02.000] New lap carId test: 00:40.000").unwrap();
+            drop(file);
+            loop {
+                let saved = NativeSectorFileV1::load(&dir.join("cache"), &request);
+                if saved
+                    .as_ref()
+                    .is_some_and(|f| f.sector_observations.len() >= lap as usize)
+                {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "native observation was not stored"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        let file = NativeSectorFileV1::load(&dir.join("cache"), &request).unwrap();
+        let model = file
+            .confirmed_model()
+            .expect("three solo observations confirm");
+        assert!(model.sector_model_confirmed);
+        assert!((model.starts[1] - 0.3).abs() < 0.002);
+        assert!((model.starts[2] - 0.65).abs() < 0.002);
+        assert!(!geometry_path(&dir.join("cache"), &request.key).exists());
+        let mut official = Vec::new();
+        while official.len() < 3 && Instant::now() < deadline {
+            match worker.try_result() {
+                Ok(WorkerResult::OfficialLap(result)) => official.push(result),
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert_eq!(
+            official
+                .iter()
+                .map(|result| result.completed_laps)
+                .collect::<Vec<_>>(),
+            [2, 3, 4]
+        );
+        worker.join();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn worker_calibrates_a_complete_lap_without_a_sector_log() {
+        let dir = temporary_dir();
+        let request = SessionRequest {
+            epoch: 1,
+            key: EvoTrackKey::new("Test", "GP", 4000.0).unwrap(),
+            track_name: "Test".into(),
+            track_length_m: 4000.0,
+        };
+        let radius = 4000.0 / std::f64::consts::TAU;
+        let mut geometry = GeometryFileV1::blank(&request);
+        geometry.active_outline = Some(GeometryOutline {
+            name: "Test".into(),
+            length: 4000.0,
+            x: (0..1000)
+                .map(|i| (radius * (i as f64 * std::f64::consts::TAU / 1000.0).cos()) as f32)
+                .collect(),
+            y: (0..1000)
+                .map(|i| (radius * (i as f64 * std::f64::consts::TAU / 1000.0).sin()) as f32)
+                .collect(),
+            closed: true,
+            geometry_revision: 1,
+        });
+        geometry.outline_valid = true;
+        geometry.save(&dir, &request).unwrap();
+        let mut worker = EvoLearningWorker::spawn(dir.join("no-logs"), Some(dir.clone()));
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while worker.try_result().is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let send = |seconds: f64, clock: u32, counter: u32, raw: f64| {
+            let mut sample = telemetry_sample(seconds, clock, raw, 100.0);
+            sample.epoch = 1;
+            sample.closed = true;
+            sample.native_npos = raw;
+            sample.lap_counter = counter;
+            sample.last_lap_ms = 40_000;
+            sample.track_length_m = 4000.0;
+            sample.active_cars = 1;
+            sample.in_pit = false;
+            sample.lap_valid = true;
+            let angle = (raw + 0.19) * std::f64::consts::TAU;
+            sample.position = Some(((radius * angle.cos()) as f32, (radius * angle.sin()) as f32));
+            worker.sample(sample);
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        send(0.0, 39_900, 0, 0.0205);
+        send(0.1, 0, 1, 0.023);
+        for step in 1..400u32 {
+            send(
+                0.1 + f64::from(step) * 0.1,
+                step * 100,
+                1,
+                (0.023 + f64::from(step) / 400.0).rem_euclid(1.0),
+            );
+        }
+        send(40.1, 0, 2, 0.023);
+        let map = loop {
+            match worker.try_result() {
+                Ok(WorkerResult::MappingUpdated { map, .. }) => break map,
+                _ => {
+                    assert!(Instant::now() < deadline, "calibration result timed out");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        };
+        assert!((map.raw_npos_knots[0] - 0.19).abs() < 0.002);
+        let saved = GeometryFileV1::load_or_migrate(&dir, &request).unwrap();
+        assert_eq!(saved.calibration_runs.len(), 1);
+        assert!(saved.native_to_outline.is_some());
+        worker.join();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2658,209 +2976,6 @@ mod tests {
     }
 
     #[test]
-    fn learned_cache_keeps_geometry_and_anchored_sectors_together() {
-        let dir = temporary_dir();
-        let request = SessionRequest {
-            epoch: 1,
-            key: key(),
-            track_name: "Red Bull Ring".into(),
-            track_length_m: 4318.0,
-        };
-        let radius = 4318.0 / std::f64::consts::TAU;
-        let track = Track {
-            name: request.track_name.clone(),
-            length: request.track_length_m,
-            x: (0..1000)
-                .map(|i| (i as f64 * std::f64::consts::TAU / 1000.0).cos() as f32 * radius as f32)
-                .collect(),
-            y: (0..1000)
-                .map(|i| (i as f64 * std::f64::consts::TAU / 1000.0).sin() as f32 * radius as f32)
-                .collect(),
-            sectors: FALLBACK_SECTORS.to_vec(),
-            geometry_revision: 1,
-            ..Track::default()
-        };
-        let anchors: Vec<_> = [0.25, 0.65]
-            .into_iter()
-            .map(|pct| {
-                let angle = pct * std::f64::consts::TAU;
-                BoundaryAnchor {
-                    x_m: (angle.cos() * radius) as f32,
-                    y_m: (angle.sin() * radius) as f32,
-                    dir_x: -angle.sin() as f32,
-                    dir_y: angle.cos() as f32,
-                    pct_on_revision: pct,
-                }
-            })
-            .collect();
-        let mut estimator = SectorEstimator::default();
-        for id in 1..=3 {
-            assert_eq!(
-                estimator.observe_anchors(anchors.clone(), 1, id),
-                ObserveResult::Accepted
-            );
-        }
-        let mut state = EvoLearnedFile::blank(&request);
-        state.active_outline = Some(track);
-        state.outline_valid = true;
-        state.observations = estimator.observations.iter().cloned().collect();
-        assert!(state.valid(&request));
-        state.save(&dir, &request).unwrap();
-        state.save(&dir, &request).unwrap();
-        let path = learned_path(&dir, &request.key);
-        fs::write(&path, b"corrupt").unwrap();
-        let recovered = EvoLearnedFile::load(&dir, &request).unwrap();
-        assert_eq!(recovered.observations.len(), 3);
-        recovered.save(&dir, &request).unwrap();
-        assert!(EvoLearnedFile::load(&dir, &request).is_some());
-        let mut mismatched = recovered.clone();
-        mismatched.observations[0].reference_revision = 2;
-        assert!(!mismatched.valid(&request));
-        let newer = br#"{"schemaVersion":99}"#;
-        fs::write(&path, newer).unwrap();
-        assert!(recovered.save(&dir, &request).is_err());
-        assert_eq!(fs::read(&path).unwrap(), newer);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn session_selection_promotes_only_with_migrated_confirmed_sectors() {
-        let dir = temporary_dir();
-        let logs = dir.join("logs");
-        fs::create_dir_all(&logs).unwrap();
-        let length = std::f64::consts::TAU * 520.0;
-        let key = EvoTrackKey::new("Test", "GP", length).unwrap();
-        let request = SessionRequest {
-            epoch: 2,
-            key,
-            track_name: "Test".into(),
-            track_length_m: length,
-        };
-        let points = |radius: f32| -> Vec<(f32, f32)> {
-            (0..1000)
-                .map(|i| {
-                    let angle = i as f32 * std::f32::consts::TAU / 1000.0;
-                    (radius * angle.cos(), radius * angle.sin())
-                })
-                .collect()
-        };
-        let old = points(500.0);
-        let track = Track {
-            name: "Test".into(),
-            length,
-            x: old.iter().map(|p| p.0).collect(),
-            y: old.iter().map(|p| p.1).collect(),
-            sectors: FALLBACK_SECTORS.to_vec(),
-            geometry_revision: 1,
-            ..Track::default()
-        };
-        let anchors: Vec<_> = [0.25, 0.65]
-            .into_iter()
-            .map(|pct| {
-                let angle = pct * std::f64::consts::TAU;
-                BoundaryAnchor {
-                    x_m: (angle.cos() * 500.0) as f32,
-                    y_m: (angle.sin() * 500.0) as f32,
-                    dir_x: -angle.sin() as f32,
-                    dir_y: angle.cos() as f32,
-                    pct_on_revision: pct,
-                }
-            })
-            .collect();
-        let mut estimator = SectorEstimator::default();
-        for id in 1..=3 {
-            assert_eq!(
-                estimator.observe_anchors(anchors.clone(), 1, id),
-                ObserveResult::Accepted
-            );
-        }
-        let mut state = EvoLearnedFile::blank(&request);
-        state.active_outline = Some(track);
-        state.outline_valid = true;
-        state.observations = estimator.observations.into_iter().collect();
-        for _ in 0..3 {
-            assert!(state.candidate_pool.observe(OutlineCandidate {
-                track_key: request.key.outline_key(),
-                topology: RouteTopology::Closed,
-                domain: SamplingDomain::MeasuredDistance,
-                valid: true,
-                session_id: 1,
-                points: points(520.0)
-            }));
-        }
-        state.next_session_id = 2;
-        state.save(&dir, &request).unwrap();
-        let mut worker = EvoLearningWorker::spawn(logs, Some(dir.clone()));
-        worker.start_session(request.clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let loaded = loop {
-            if let Ok(result) = worker.try_result() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "worker selection timed out");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        match loaded {
-            WorkerResult::SessionLoaded {
-                outline: Some((selected, true)),
-                sectors: Some(sectors),
-                ..
-            } => {
-                assert_eq!(selected.geometry_revision, 2);
-                assert!((selected.x[0] - 520.0).abs() < 0.1);
-                assert_eq!(sectors.len(), 3);
-            }
-            _ => panic!("expected migrated selection"),
-        }
-        let saved = EvoLearnedFile::load(&dir, &request).unwrap();
-        assert!(
-            saved
-                .observations
-                .iter()
-                .all(|observation| observation.reference_revision == 2)
-        );
-        assert_eq!(saved.observations[0].anchors[0].x_m, anchors[0].x_m);
-        worker.join();
-        let veto_dir = dir.join("veto");
-        state.candidate_pool = CandidateHistory::default();
-        for _ in 0..3 {
-            assert!(state.candidate_pool.observe(OutlineCandidate {
-                track_key: request.key.outline_key(),
-                topology: RouteTopology::Closed,
-                domain: SamplingDomain::MeasuredDistance,
-                valid: true,
-                session_id: 1,
-                points: points(550.0)
-            }));
-        }
-        state.save(&veto_dir, &request).unwrap();
-        let mut worker = EvoLearningWorker::spawn(dir.join("logs"), Some(veto_dir.clone()));
-        worker.start_session(request.clone());
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let loaded = loop {
-            if let Ok(result) = worker.try_result() {
-                break result;
-            }
-            assert!(Instant::now() < deadline, "worker veto timed out");
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        match loaded {
-            WorkerResult::SessionLoaded {
-                outline: Some((selected, true)),
-                sectors: Some(sectors),
-                ..
-            } => {
-                assert_eq!(selected.geometry_revision, 1);
-                assert!((selected.x[0] - 500.0).abs() < 0.1);
-                assert_eq!(sectors.len(), 3);
-            }
-            _ => panic!("expected old consistent reference"),
-        }
-        worker.join();
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
     fn diagnostics_file_is_bounded_and_keeps_recent_events() {
         let dir = temporary_dir();
         let mut diagnostics = DiagnosticLog::new(Some(&dir));
@@ -2873,739 +2988,6 @@ mod tests {
         assert!(contents.contains("safe event 1999"));
         assert!(!contents.contains("safe event 0000"));
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn three_consistent_independent_laps_confirm_and_outliers_do_not_move_them() {
-        let mut estimator = SectorEstimator::default();
-        assert!(estimator.observe(0.327, 0.687, 1));
-        assert!(estimator.observe(0.3274, 0.6881, 2));
-        assert!(estimator.confirmed_starts().is_none());
-        assert!(estimator.observe(0.3268, 0.6874, 3));
-        let confirmed = estimator.confirmed_starts().unwrap();
-        assert!((confirmed[1] - 0.327).abs() < 0.001);
-        assert!((confirmed[2] - 0.6874).abs() < 0.001);
-        assert!(!estimator.observe(0.5, 0.8, 4));
-        assert_eq!(estimator.confirmed_starts(), Some(confirmed));
-    }
-
-    #[test]
-    fn monza_like_boundaries_confirm_after_three_coherent_observations() {
-        let mut estimator = SectorEstimator::default();
-        for (id, s2, s3) in [
-            (1, 0.33647, 0.65591),
-            (2, 0.33657, 0.65581),
-            (3, 0.33637, 0.65601),
-        ] {
-            assert!(estimator.observe(s2, s3, id));
-        }
-        let starts = estimator.confirmed_starts().unwrap();
-        assert!((starts[1] - 0.33647).abs() < 0.0002);
-        assert!((starts[2] - 0.65591).abs() < 0.0002);
-    }
-
-    #[test]
-    fn sector_width_uses_track_length_and_accepts_short_sectors() {
-        assert!(valid_sector_boundaries_for_length(&[0.51, 0.62], 1_944.0));
-        assert!(valid_sector_boundaries_for_length(&[0.30, 0.315], 4_318.0));
-        assert!(!valid_sector_boundaries_for_length(&[0.30, 0.315], 1_000.0));
-        assert!(!valid_sector_boundaries_for_length(
-            &[0.30, 0.315],
-            f64::NAN
-        ));
-    }
-
-    #[test]
-    fn anchor_projection_stays_near_its_previous_progress_and_direction() {
-        let track = Track {
-            x: (0..1000)
-                .map(|i| (i as f32 * std::f32::consts::TAU / 1000.0).cos() * 500.0)
-                .collect(),
-            y: (0..1000)
-                .map(|i| (i as f32 * std::f32::consts::TAU / 1000.0).sin() * 500.0)
-                .collect(),
-            ..Track::default()
-        };
-        let anchor = BoundaryAnchor {
-            x_m: 0.0,
-            y_m: 500.0,
-            dir_x: -1.0,
-            dir_y: 0.0,
-            pct_on_revision: 0.25,
-        };
-        assert!((project_anchor_on_outline(&anchor, &track).unwrap() - 0.25).abs() < 0.001);
-        let wrong_direction = BoundaryAnchor {
-            dir_x: 1.0,
-            ..anchor.clone()
-        };
-        assert!(project_anchor_on_outline(&wrong_direction, &track).is_none());
-        let wrong_progress = BoundaryAnchor {
-            pct_on_revision: 0.75,
-            ..anchor
-        };
-        assert!(project_anchor_on_outline(&wrong_progress, &track).is_none());
-    }
-
-    #[test]
-    fn ambiguous_nearby_crossing_vetoes_anchor_projection() {
-        let mut track = Track {
-            x: vec![1000.0; 1000],
-            y: vec![1000.0; 1000],
-            ..Track::default()
-        };
-        for index in [100, 130] {
-            track.x[index] = -10.0;
-            track.y[index] = 0.0;
-            track.x[index + 1] = 10.0;
-            track.y[index + 1] = 0.0;
-        }
-        let anchor = BoundaryAnchor {
-            x_m: 0.0,
-            y_m: 0.0,
-            dir_x: 1.0,
-            dir_y: 0.0,
-            pct_on_revision: 0.115,
-        };
-        assert!(project_anchor_on_outline(&anchor, &track).is_none());
-    }
-
-    #[test]
-    fn migrated_anchors_preserve_confirmed_physical_boundaries() {
-        let offset = 0.02;
-        let track = Track {
-            x: (0..1000)
-                .map(|i| {
-                    ((i as f64 / 1000.0 - offset) * std::f64::consts::TAU).cos() as f32 * 500.0
-                })
-                .collect(),
-            y: (0..1000)
-                .map(|i| {
-                    ((i as f64 / 1000.0 - offset) * std::f64::consts::TAU).sin() as f32 * 500.0
-                })
-                .collect(),
-            ..Track::default()
-        };
-        let anchors = [0.25, 0.65].map(|pct| {
-            let angle = pct * std::f64::consts::TAU;
-            BoundaryAnchor {
-                x_m: (angle.cos() * 500.0) as f32,
-                y_m: (angle.sin() * 500.0) as f32,
-                dir_x: -angle.sin() as f32,
-                dir_y: angle.cos() as f32,
-                pct_on_revision: pct,
-            }
-        });
-        let mut estimator = SectorEstimator::default();
-        for fingerprint in 1..=3 {
-            assert_eq!(
-                estimator.observe_anchors(anchors.to_vec(), 1, fingerprint),
-                ObserveResult::Accepted
-            );
-        }
-        let migrated = estimator.migrate_to(&track, 2, 3_142.0).unwrap();
-        let starts = migrated.confirmed_starts().unwrap();
-        assert!((starts[1] - 0.27).abs() < 0.001 && (starts[2] - 0.67).abs() < 0.001);
-        assert!(
-            migrated
-                .observations
-                .iter()
-                .all(|item| item.reference_revision == 2 && item.anchors[0].x_m == anchors[0].x_m)
-        );
-        let wrong_track = Track {
-            x: track.x.iter().map(|x| x + 200.0).collect(),
-            ..track
-        };
-        assert!(estimator.migrate_to(&wrong_track, 2, 3_142.0).is_none());
-    }
-
-    #[test]
-    fn confirms_variable_counts_and_quarantines_count_changes() {
-        for count in [1, 2, 3, 4, 10] {
-            let boundaries: Vec<_> = (1..count)
-                .map(|index| index as f64 / count as f64)
-                .collect();
-            let mut estimator = SectorEstimator::default();
-            for fingerprint in 1..=3 {
-                assert_eq!(
-                    estimator.observe_boundaries(boundaries.clone(), fingerprint),
-                    ObserveResult::Accepted
-                );
-            }
-            let confirmed = estimator.confirmed_starts().unwrap();
-            assert_eq!(confirmed.len(), count);
-            let different = if count == 2 {
-                vec![0.3, 0.7]
-            } else {
-                vec![0.5]
-            };
-            assert!(matches!(
-                estimator.observe_boundaries(different, 4),
-                ObserveResult::Quarantined { .. }
-            ));
-            assert_eq!(estimator.confirmed_starts(), Some(confirmed));
-        }
-    }
-
-    #[test]
-    fn repeated_outliers_are_quarantined_and_report_a_separate_cluster() {
-        let mut estimator = SectorEstimator::default();
-        estimator.observe(0.327, 0.687, 1);
-        estimator.observe(0.3274, 0.6881, 2);
-        estimator.observe(0.3268, 0.6874, 3);
-        let confirmed = estimator.confirmed_starts().unwrap();
-        assert_eq!(
-            estimator.observe_detailed(0.401, 0.721, 4),
-            ObserveResult::Quarantined { new_cluster: false }
-        );
-        assert_eq!(
-            estimator.observe_detailed(0.400, 0.720, 5),
-            ObserveResult::Quarantined { new_cluster: false }
-        );
-        assert_eq!(
-            estimator.observe_detailed(0.402, 0.722, 6),
-            ObserveResult::Quarantined { new_cluster: true }
-        );
-        assert_eq!(estimator.confirmed_starts(), Some(confirmed));
-        assert_eq!(estimator.observations.len(), 3);
-        assert_eq!(estimator.quarantined.len(), 3);
-    }
-
-    #[test]
-    fn lap_quality_latches_implausible_speed_and_track_metadata() {
-        let mut lap = CurrentLap::new(&telemetry_sample(0.0, 0, 0.1, 30.0), false);
-        let mut bad_speed = telemetry_sample(0.05, 50, 0.101, f32::NAN);
-        lap.add_sample(&bad_speed, false);
-        assert!(lap.invalid);
-        assert!(lap.invalid_reasons.contains(&"invalid_speed"));
-
-        bad_speed = telemetry_sample(0.10, 100, 0.102, 30.0);
-        bad_speed.track_length_m = f32::NAN;
-        lap.add_sample(&bad_speed, false);
-        assert!(lap.invalid);
-        assert!(lap.invalid_reasons.contains(&"invalid_track_length"));
-    }
-
-    #[test]
-    fn lap_progress_is_relative_to_its_first_sample_and_wraps_at_zero() {
-        let mut first = telemetry_sample(0.0, 0, 0.999, 30.0);
-        first.position = Some((-132.0, -393.0));
-        let mut lap = CurrentLap::new(&first, false);
-        assert_eq!(lap.samples[0].pct, 0.0);
-
-        let mut after_wrap = telemetry_sample(0.05, 50, 0.001, 30.0);
-        after_wrap.position = Some((-130.0, -392.0));
-        lap.add_sample(&after_wrap, false);
-
-        assert!((lap.samples[1].pct - 0.002).abs() < 1e-9);
-        assert!(!lap.invalid_reasons.contains(&"projected_progress_reversed"));
-        assert!(
-            !lap.invalid_reasons
-                .contains(&"invalid_progress_or_sample_limit")
-        );
-    }
-
-    #[test]
-    fn finish_position_accepts_small_cyclic_progress_offsets_at_the_line() {
-        assert!(finish_position_matches(
-            Some((-136.7, -391.2)),
-            Some((-132.4, -393.1)),
-            Some(0.9827),
-            Some(0.9992),
-            true,
-        ));
-        assert!(finish_position_matches(
-            Some((-135.2, -391.0)),
-            Some((-130.9, -392.9)),
-            Some(0.9840),
-            Some(0.0006),
-            true,
-        ));
-        assert!(!finish_position_matches(
-            Some((0.0, 0.0)),
-            Some((100.0, 0.0)),
-            Some(0.98),
-            Some(0.01),
-            true,
-        ));
-    }
-
-    #[test]
-    fn nearest_lap_match_resolves_close_durations_and_keeps_oldest_ties() {
-        assert_eq!(
-            nearest_telemetry_candidate(&[(0, 42), (1, 0)]),
-            Some((1, 0))
-        );
-        assert_eq!(
-            nearest_telemetry_candidate(&[(0, 10), (1, 10)]),
-            Some((0, 10))
-        );
-    }
-
-    #[test]
-    fn duplicate_fingerprints_are_ignored_and_observation_history_is_bounded() {
-        let mut estimator = SectorEstimator::default();
-        for fingerprint in 1..=100 {
-            assert!(estimator.observe(0.3, 0.7, fingerprint));
-        }
-        assert_eq!(estimator.observations.len(), MAX_OBSERVATIONS);
-        assert!(!estimator.observe(0.3, 0.7, 100));
-        assert!(estimator.confirmed_starts().is_some());
-    }
-
-    #[test]
-    fn widely_disagreeing_observations_stay_provisional_until_a_cluster_forms() {
-        let mut estimator = SectorEstimator::default();
-        assert!(estimator.observe(0.25, 0.60, 1));
-        assert!(estimator.observe(0.40, 0.72, 2));
-        assert!(estimator.observe(0.30, 0.66, 3));
-        assert!(estimator.confirmed_starts().is_none());
-        assert!(estimator.observe(0.301, 0.661, 4));
-        assert!(estimator.observe(0.299, 0.659, 5));
-        assert!(estimator.confirmed_starts().is_some());
-    }
-
-    #[test]
-    fn sidecar_round_trips_and_rejects_corrupt_or_mismatched_data() {
-        let dir = temporary_dir();
-        let path = sidecar_path(&dir, &key());
-        let mut estimator = SectorEstimator::default();
-        estimator.observe(0.327, 0.687, 1);
-        estimator.observe(0.3275, 0.688, 2);
-        estimator.observe(0.3265, 0.6875, 3);
-        estimator.save(&path, key(), 4318.0).unwrap();
-        let loaded = SectorEstimator::from_file(&path, &key(), 4318.0);
-        assert!(loaded.confirmed_starts().is_some());
-        assert!(
-            SectorEstimator::from_file(&path, &key(), 5100.0)
-                .confirmed_starts()
-                .is_none()
-        );
-        fs::write(&path, b"not json").unwrap();
-        assert!(
-            SectorEstimator::from_file(&path, &key(), 4318.0)
-                .confirmed_starts()
-                .is_none()
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn layout_cache_checks_identity_and_recovers_from_its_backup() {
-        let dir = temporary_dir();
-        let key = key();
-        let path = layout_path(&dir, &key);
-        let track = Track {
-            name: "Red Bull Ring".into(),
-            length: 4318.0,
-            x: (0..100)
-                .map(|index| {
-                    let angle = index as f32 * std::f32::consts::TAU / 100.0;
-                    angle.cos() * 500.0
-                })
-                .collect(),
-            y: (0..100)
-                .map(|index| {
-                    let angle = index as f32 * std::f32::consts::TAU / 100.0;
-                    angle.sin() * 500.0
-                })
-                .collect(),
-            sectors: FALLBACK_SECTORS.to_vec(),
-            ..Track::default()
-        };
-        save_layout(&path, &key, &track, true).unwrap();
-        assert!(load_layout(&path, &key, "Red Bull Ring", 4318.0).is_some());
-        assert!(load_layout(&path, &key, "Red Bull Ring", 5000.0).is_none());
-        assert!(
-            load_layout(
-                &path,
-                &EvoTrackKey::new("Red Bull Ring", "National", 4318.0).unwrap(),
-                "Red Bull Ring",
-                4318.0
-            )
-            .is_none()
-        );
-
-        let backup = backup_path(&path);
-        fs::copy(&path, &backup).unwrap();
-        fs::write(&path, b"corrupt primary").unwrap();
-        assert!(load_layout(&path, &key, "Red Bull Ring", 4318.0).is_some());
-        save_layout(&path, &key, &track, true).unwrap();
-        assert!(read_layout_file(&backup).is_some());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn old_layout_schema_is_ignored_and_replaced() {
-        let dir = temporary_dir();
-        let key = key();
-        let path = layout_path(&dir, &key);
-        let track = Track {
-            name: "Red Bull Ring".into(),
-            length: 4318.0,
-            x: (0..100)
-                .map(|index| {
-                    let angle = index as f32 * std::f32::consts::TAU / 100.0;
-                    angle.cos() * 500.0
-                })
-                .collect(),
-            y: (0..100)
-                .map(|index| {
-                    let angle = index as f32 * std::f32::consts::TAU / 100.0;
-                    angle.sin() * 500.0
-                })
-                .collect(),
-            sectors: FALLBACK_SECTORS.to_vec(),
-            ..Track::default()
-        };
-        save_layout(&path, &key, &track, true).unwrap();
-        let mut old = read_layout_file(&path).unwrap();
-        old.schema_version = 1;
-        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        assert!(load_layout(&path, &key, "Red Bull Ring", 4318.0).is_none());
-
-        save_layout(&path, &key, &track, true).unwrap();
-        assert!(load_layout(&path, &key, "Red Bull Ring", 4318.0).is_some());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn old_sector_schema_is_ignored_and_replaced() {
-        let dir = temporary_dir();
-        let path = sidecar_path(&dir, &key());
-        let mut estimator = SectorEstimator::default();
-        estimator.observe(0.327, 0.687, 1);
-        estimator.observe(0.3275, 0.688, 2);
-        estimator.observe(0.3265, 0.6875, 3);
-        estimator.save(&path, key(), 4318.0).unwrap();
-        let mut old = read_sector_file(&path).unwrap();
-        old.schema_version = 1;
-        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        assert!(
-            SectorEstimator::from_file(&path, &key(), 4318.0)
-                .confirmed_starts()
-                .is_none()
-        );
-
-        estimator.save(&path, key(), 4318.0).unwrap();
-        assert!(
-            SectorEstimator::from_file(&path, &key(), 4318.0)
-                .confirmed_starts()
-                .is_some()
-        );
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn sector_save_keeps_a_valid_backup_when_the_primary_is_corrupt() {
-        let dir = temporary_dir();
-        let path = sidecar_path(&dir, &key());
-        let mut estimator = SectorEstimator::default();
-        estimator.observe(0.327, 0.687, 1);
-        estimator.observe(0.3275, 0.688, 2);
-        estimator.observe(0.3265, 0.6875, 3);
-        estimator.save(&path, key(), 4318.0).unwrap();
-        let backup = backup_path(&path);
-        fs::copy(&path, &backup).unwrap();
-        fs::write(&path, b"corrupt primary").unwrap();
-        assert!(
-            SectorEstimator::from_file(&path, &key(), 4318.0)
-                .confirmed_starts()
-                .is_some()
-        );
-        estimator.observe(0.3271, 0.6872, 4);
-        estimator.save(&path, key(), 4318.0).unwrap();
-        assert!(read_sector_file(&backup).is_some());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn save_does_not_overwrite_a_newer_sidecar_schema() {
-        let dir = temporary_dir();
-        let path = sidecar_path(&dir, &key());
-        let mut estimator = SectorEstimator::default();
-        estimator.observe(0.327, 0.687, 1);
-        estimator.observe(0.3275, 0.688, 2);
-        estimator.observe(0.3265, 0.6875, 3);
-        estimator.save(&path, key(), 4318.0).unwrap();
-        let mut newer = read_sector_file(&path).unwrap();
-        newer.schema_version += 1;
-        let newer_bytes = serde_json::to_vec(&newer).unwrap();
-        fs::write(&path, &newer_bytes).unwrap();
-        assert!(estimator.save(&path, key(), 4318.0).is_err());
-        assert_eq!(fs::read(&path).unwrap(), newer_bytes);
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn failed_replacement_leaves_a_recoverable_previous_file() {
-        let dir = temporary_dir();
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.json");
-        fs::write(&path, b"old-good").unwrap();
-        let backup = backup_path(&path);
-        fs::rename(&path, &backup).unwrap();
-        assert_eq!(fs::read(&backup).unwrap(), b"old-good");
-        atomic_replace(&path, b"new-good").unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"new-good");
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn interpolation_uses_distance_progress_not_elapsed_time_ratio() {
-        let samples = [
-            LapSample {
-                lap_time: 35.95,
-                pct: 0.2995,
-                ..Default::default()
-            },
-            LapSample {
-                lap_time: 36.05,
-                pct: 0.30,
-                ..Default::default()
-            },
-            LapSample {
-                lap_time: 79.95,
-                pct: 0.7195,
-                ..Default::default()
-            },
-            LapSample {
-                lap_time: 80.05,
-                pct: 0.72,
-                ..Default::default()
-            },
-        ];
-        assert!((position_at_lap_time(&samples, 36.0).unwrap() - 0.29975).abs() < 1e-12);
-        assert!((position_at_lap_time(&samples, 80.0).unwrap() - 0.71975).abs() < 1e-12);
-        assert_eq!(36.0 / 120.0, 0.30);
-        assert_ne!(80.0 / 120.0, 0.72);
-        assert_eq!(
-            position_at_lap_time(&samples, 50.0),
-            Err("sample_gap_over_250ms")
-        );
-
-        let wide_gap = [
-            LapSample {
-                lap_time: 10.0,
-                pct: 0.1,
-                ..Default::default()
-            },
-            LapSample {
-                lap_time: 10.8,
-                pct: 0.2,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(
-            position_at_lap_time(&wide_gap, 10.4),
-            Err("sample_gap_over_250ms")
-        );
-    }
-
-    #[test]
-    fn candidate_uses_the_logged_split_clock_to_find_distance_boundaries() {
-        let mut samples = Vec::new();
-        for step in 0..=2_400 {
-            let time = step as f64 * 0.05;
-            let pct = if time <= 36.0 {
-                0.30 * time / 36.0
-            } else if time <= 80.0 {
-                0.30 + 0.42 * (time - 36.0) / 44.0
-            } else {
-                0.72 + 0.28 * (time - 80.0) / 40.0
-            };
-            samples.push(LapSample {
-                lap_time: time,
-                pct,
-                absolute_pct: pct,
-                position: ((pct * 4_318.0) as f32, 0.0),
-                reference_revision: 1,
-            });
-        }
-        let mut lap = TelemetryLap {
-            epoch: 7,
-            reference_revision: 1,
-            closed: true,
-            track_length_m: 4_318.0,
-            completed_at: 120.0,
-            lap_ms: 120_000,
-            started_at_zero: true,
-            valid: true,
-            in_pit: false,
-            all_solo: true,
-            out_lap: false,
-            invalid: false,
-            invalid_reasons: Vec::new(),
-            finish_gap_valid: true,
-            finish_position_valid: true,
-            full_course_coverage: true,
-            samples,
-        };
-        let log = LoggedLap {
-            split_ms: vec![36_000, 44_000, 40_000],
-            lap_ms: 120_000,
-            fingerprint: 91,
-        };
-        let boundaries = lap.candidate(&log).unwrap();
-        let (s2, s3) = (boundaries[0].pct_on_revision, boundaries[1].pct_on_revision);
-        assert!((s2 - 0.30).abs() < 1e-9);
-        assert!((s3 - 0.72).abs() < 1e-9);
-        assert_ne!(s3, 80.0 / 120.0);
-        lap.finish_position_valid = false;
-        assert_eq!(
-            lap.candidate(&log).unwrap_err(),
-            "finish_line_projection_mismatch"
-        );
-    }
-
-    #[test]
-    fn variable_splits_produce_complete_anchored_sector_vectors() {
-        let samples: Vec<_> = (0..=2_400)
-            .map(|step| {
-                let time = step as f64 * 0.05;
-                let pct = time / 120.0;
-                LapSample {
-                    lap_time: time,
-                    pct,
-                    absolute_pct: pct,
-                    position: ((pct * 4318.0) as f32, 0.0),
-                    reference_revision: 1,
-                }
-            })
-            .collect();
-        let lap = TelemetryLap {
-            epoch: 1,
-            reference_revision: 1,
-            closed: false,
-            track_length_m: 4318.0,
-            completed_at: 120.0,
-            lap_ms: 120_000,
-            started_at_zero: true,
-            valid: true,
-            in_pit: false,
-            all_solo: true,
-            out_lap: false,
-            invalid: false,
-            invalid_reasons: Vec::new(),
-            finish_gap_valid: true,
-            finish_position_valid: true,
-            full_course_coverage: true,
-            samples,
-        };
-        for count in [2, 3, 4, 10] {
-            let logged = LoggedLap {
-                split_ms: vec![120_000 / count as u32; count],
-                lap_ms: 120_000,
-                fingerprint: 1,
-            };
-            let anchors = lap.candidate(&logged).unwrap();
-            assert_eq!(anchors.len(), count - 1);
-            let mut estimator = SectorEstimator::default();
-            for id in 1..=3 {
-                assert_eq!(
-                    estimator.observe_anchors(anchors.clone(), 1, id),
-                    ObserveResult::Accepted
-                );
-            }
-            assert_eq!(estimator.confirmed_starts().unwrap().len(), count);
-        }
-    }
-
-    #[test]
-    fn three_subsequent_matched_laps_confirm_without_changing_active_sectors() {
-        let request = SessionRequest {
-            epoch: 1,
-            key: key(),
-            track_name: "Red Bull Ring".into(),
-            track_length_m: 4318.0,
-        };
-        let mut estimator = SectorEstimator::default();
-        let mut completed = VecDeque::new();
-        let mut logs = VecDeque::new();
-        let mut fingerprints = HashSet::new();
-        let mut fingerprint_order = VecDeque::new();
-        let mut diagnostics = DiagnosticLog::new(None);
-        let active_sectors = FALLBACK_SECTORS;
-        let radius = 4318.0 / std::f64::consts::TAU;
-        let mut learned = EvoLearnedFile::blank(&request);
-        learned.active_outline = Some(Track {
-            name: request.track_name.clone(),
-            length: 4318.0,
-            x: (0..1000)
-                .map(|index| {
-                    (radius * (index as f64 * std::f64::consts::TAU / 1000.0).cos()) as f32
-                })
-                .collect(),
-            y: (0..1000)
-                .map(|index| {
-                    (radius * (index as f64 * std::f64::consts::TAU / 1000.0).sin()) as f32
-                })
-                .collect(),
-            sectors: active_sectors.to_vec(),
-            geometry_revision: 1,
-            ..Track::default()
-        });
-        learned.outline_valid = true;
-        for lap_index in 0..3 {
-            let sample = |step: usize| {
-                let pct = step as f64 / 2400.0;
-                let angle = pct * std::f64::consts::TAU;
-                let radius = 4318.0 / std::f64::consts::TAU;
-                TelemetrySample {
-                    epoch: 1,
-                    reference_revision: 1,
-                    closed: true,
-                    seconds: lap_index as f64 * 120.0 + step as f64 * 0.05,
-                    lap_counter: lap_index,
-                    lap_clock_ms: (step * 50) as u32,
-                    last_lap_ms: 120_000,
-                    lap_valid: true,
-                    in_pit: false,
-                    active_cars: 1,
-                    speed_mps: 36.0,
-                    track_length_m: 4318.0,
-                    position: Some(((radius * angle.cos()) as f32, (radius * angle.sin()) as f32)),
-                    projected_pct: Some(pct),
-                    projection_distance_m: Some(0.0),
-                }
-            };
-            let mut current = CurrentLap::new(&sample(0), false);
-            for step in 1..2400 {
-                current.add_sample(&sample(step), false);
-            }
-            completed.push_back(current.finish(
-                120_000,
-                (lap_index + 1) as f64 * 120.0,
-                false,
-                true,
-                true,
-            ));
-            logs.push_back(PendingLog {
-                epoch: 1,
-                received_at: (lap_index + 1) as f64 * 120.0,
-                lap: LoggedLap {
-                    split_ms: vec![36_000, 44_000, 40_000],
-                    lap_ms: 120_000,
-                    fingerprint: u64::from(lap_index + 1),
-                },
-            });
-            try_match_laps(
-                &mut logs,
-                &mut completed,
-                MatchContext {
-                    session: &request,
-                    estimator: Some(&mut estimator),
-                    learned: Some(&mut learned),
-                    track_cache: None,
-                    fingerprints: &mut fingerprints,
-                    fingerprint_order: &mut fingerprint_order,
-                    diagnostics: &mut diagnostics,
-                    current_seconds: (lap_index + 1) as f64 * 120.0,
-                },
-            );
-            assert_eq!(active_sectors, FALLBACK_SECTORS);
-            assert_eq!(estimator.confirmed_starts().is_some(), lap_index == 2);
-            assert_eq!(learned.observations.len(), lap_index as usize + 1);
-        }
     }
 
     fn temporary_dir() -> PathBuf {
@@ -3624,7 +3006,7 @@ mod tests {
     ) -> TelemetrySample {
         TelemetrySample {
             epoch: 1,
-            reference_revision: 1,
+            native_npos: pct,
             closed: true,
             seconds,
             lap_counter: 1,
@@ -3636,8 +3018,6 @@ mod tests {
             speed_mps,
             track_length_m: 4_318.0,
             position: Some(((pct * 4_318.0) as f32, 0.0)),
-            projected_pct: Some(pct),
-            projection_distance_m: Some(0.0),
         }
     }
 }

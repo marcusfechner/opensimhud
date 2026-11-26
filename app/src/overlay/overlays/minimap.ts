@@ -8,7 +8,7 @@ import type { ViewState, ViewTrack } from "../view";
 
 interface Paths {
   road: Path2D;
-  startLine: Path2D;
+  startLine: Path2D | null;
   finishLine: Path2D | null;
   sectorLines: Path2D[];
 }
@@ -44,15 +44,19 @@ HUD.register("minimap", {
       for (let i = 1; i < n; i++) road.lineTo(track.x[i], track.y[i]);
       if (track.closed) road.closePath();
       const crossLine = (pct: number, half: number) => {
-        const i = track.closed ? Math.floor(pct * n) % n : Math.min(n - 1, Math.floor(Math.max(0, pct) * (n - 1)));
+        const f = track.closed ? pct * n : Math.max(0, Math.min(1, pct)) * (n - 1);
+        const base = Math.floor(f), i = track.closed ? base % n : Math.min(n - 1, base);
+        const j = track.closed ? (i + 1) % n : Math.min(i + 1, n - 1), t = f - base;
+        const x = track.x[i] + (track.x[j] - track.x[i]) * t, y = track.y[i] + (track.y[j] - track.y[i]) * t;
         const hd = track.heading[i];
         const nx = -Math.sin(hd), ny = Math.cos(hd);
         const p = new Path2D();
-        p.moveTo(track.x[i] - nx * half, track.y[i] - ny * half);
-        p.lineTo(track.x[i] + nx * half, track.y[i] + ny * half);
+        p.moveTo(x - nx * half, y - ny * half);
+        p.lineTo(x + nx * half, y + ny * half);
         return p;
       };
-      return { road, startLine: crossLine(0, 8), finishLine: track.closed ? null : crossLine(1, 8), sectorLines: track.sectors.slice(1).map((pct) => crossLine(pct, 7)) };
+      const sectors = track.geometrySectorStarts ?? track.sectors;
+      return { road, startLine: track.closed && sectors.length === 0 ? null : crossLine(sectors[0] ?? 0, 8), finishLine: track.closed ? null : crossLine(1, 8), sectorLines: sectors.slice(1).map((pct) => crossLine(pct, 7)) };
     }
 
     let col: Record<string, string> = {};
@@ -127,7 +131,7 @@ HUD.register("minimap", {
       if (!frameless) {
         ctx.strokeStyle = col.text;
         ctx.lineWidth = 3;
-        ctx.stroke(paths.startLine);
+        if (paths.startLine) ctx.stroke(paths.startLine);
         if (paths.finishLine) {
           ctx.strokeStyle = col.accent;
           ctx.stroke(paths.finishLine);

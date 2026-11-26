@@ -3,26 +3,31 @@
 //! The physics and graphics page layouts follow the EVO shared-memory guide. Inputs,
 //! lap timing, player data, and world positions were checked against 0.9.1 driving captures.
 
+mod geometry_mapping;
 pub mod live;
 mod logs;
+mod native_timing;
 pub(crate) mod outline;
 pub mod recording;
 mod sector_learning;
 
 use crate::adapter::{AdapterEvent, GameAdapter};
 use crate::adapters::outline::{CandidateHistory, OutlineCandidate, RouteTopology, SamplingDomain};
-use crate::input::{CarInput, Input, PlayerInput, SessionInput};
+use crate::input::{CarInput, EvoTiming, Input, PlayerInput, SessionInput};
 use crate::model::{Capabilities, Connection, Flag, Game, SessionKind, Track, Weather};
 use outline::ObservedLearner;
 use sector_learning::{
-    EvoLearningWorker, EvoTrackKey, FALLBACK_SECTORS as EVO_FALLBACK_SECTORS, PendingOpenRun,
-    SessionRequest, TelemetrySample, WorkerResult, default_log_dir,
+    EvoLearningWorker, EvoTrackKey, FALLBACK_SECTORS as EVO_FALLBACK_SECTORS, NativeSectorModel,
+    NativeToOutlineMap, PendingOpenRun, SessionRequest, TelemetrySample, WorkerResult,
+    default_log_dir, load_native_model,
 };
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 const SLIP_ANGLE_OFFSET: usize = 656;
+const NPOS_OFFSET: usize = 1244;
 
 fn session_kind(name: &str) -> SessionKind {
     let name = name.to_ascii_lowercase();
@@ -78,6 +83,7 @@ fn signed_progress_delta(from: f64, to: f64) -> f64 {
     (to - from + 0.5).rem_euclid(1.0) - 0.5
 }
 
+#[cfg(test)]
 fn project_to_track_quality(
     track: &Track,
     x: f32,
@@ -161,12 +167,15 @@ pub struct Evo {
     session_started: bool,
     selection_open: bool,
     active_sectors: Vec<f64>,
-    last_quality_pct: Option<f64>,
-    last_quality_seconds: f64,
+    native_model: Option<NativeSectorModel>,
+    pending_native_model: Option<NativeSectorModel>,
+    pending_official_laps: VecDeque<crate::input::OfficialLapResult>,
+    native_map: Option<NativeToOutlineMap>,
     reverse_progress: f64,
     outline_sample_at: f64,
     outline_started: bool,
     outline_outlap: bool,
+    outline_uncounted_reset: Option<f64>,
     outline_last_pit: bool,
     outline_all_solo: bool,
     open_route: bool,
@@ -180,9 +189,11 @@ pub struct Evo {
     retired_workers: Vec<EvoLearningWorker>,
     last_worker_sample: f64,
     last_laps: Option<u32>,
-    last_session_lap: Option<u32>,
-    last_position: Option<(f32, f32)>,
-    lap_distance: f64,
+    last_native_npos: Option<f64>,
+    last_native_time: Option<f64>,
+    last_native_world: Option<(f32, f32)>,
+    native_basis_epoch: u64,
+    native_interrupted: bool,
 }
 
 impl Default for Evo {
@@ -262,12 +273,15 @@ impl Evo {
             session_started: false,
             selection_open: false,
             active_sectors: EVO_FALLBACK_SECTORS.to_vec(),
-            last_quality_pct: None,
-            last_quality_seconds: 0.0,
+            native_model: None,
+            pending_native_model: None,
+            pending_official_laps: VecDeque::new(),
+            native_map: None,
             reverse_progress: 0.0,
             outline_sample_at: -1.0,
             outline_started: false,
             outline_outlap: false,
+            outline_uncounted_reset: None,
             outline_last_pit: false,
             outline_all_solo: true,
             open_route: false,
@@ -281,9 +295,11 @@ impl Evo {
             retired_workers: Vec::new(),
             last_worker_sample: -1.0,
             last_laps: None,
-            last_session_lap: None,
-            last_position: None,
-            lap_distance: 0.0,
+            last_native_npos: None,
+            last_native_time: None,
+            last_native_world: None,
+            native_basis_epoch: 0,
+            native_interrupted: false,
         }
     }
 
@@ -301,7 +317,6 @@ impl Evo {
             self.pending_candidate = None;
             self.pending_open = None;
             self.learner.reject_current_lap();
-            self.last_quality_pct = None;
         }
         if self.worker.is_some() {
             return false;
@@ -319,7 +334,6 @@ impl Evo {
         self.pending_candidate = None;
         self.pending_open = None;
         self.learner.reject_current_lap();
-        self.last_quality_pct = None;
         if let Some(mut worker) = self.worker.take() {
             worker.stop();
             self.retired_workers.push(worker);
@@ -356,10 +370,13 @@ impl Evo {
             match result {
                 Some(Ok(WorkerResult::SessionLoaded {
                     epoch,
-                    sectors,
                     outline,
+                    native_to_outline,
                 })) if epoch == self.session_epoch => {
-                    if self.selection_open
+                    if !self.open_route {
+                        self.native_map = native_to_outline;
+                    }
+                    if (self.selection_open || self.input.track.x.is_empty())
                         && let Some((track, valid)) = outline
                         && (self.input.track.x.is_empty()
                             || track.geometry_revision > self.input.track.geometry_revision
@@ -367,21 +384,43 @@ impl Evo {
                                 && track.x == self.input.track.x
                                 && track.y == self.input.track.y))
                     {
-                        self.active_sectors = if self.open_route {
-                            vec![0.0]
-                        } else {
-                            sectors.unwrap_or_else(|| EVO_FALLBACK_SECTORS.to_vec())
-                        };
                         self.learner.adopt(&track, valid);
                         self.input.track.geometry_revision = track.geometry_revision.max(1);
                         self.input.track.x = track.x;
                         self.input.track.y = track.y;
                         self.input.track.sectors = self.active_sectors.to_vec();
-                        self.last_quality_pct = None;
-                        self.last_quality_seconds = self.input.t;
                     }
+                    self.refresh_geometry_markers();
                 }
                 Some(Ok(WorkerResult::SessionLoaded { .. })) => {}
+                Some(Ok(WorkerResult::NativeModel { epoch, model }))
+                    if epoch == self.session_epoch && !self.open_route =>
+                {
+                    self.pending_native_model =
+                        (self.native_model.as_ref() != Some(&model)).then_some(model);
+                }
+                Some(Ok(WorkerResult::NativeModel { .. })) => {}
+                Some(Ok(WorkerResult::MappingUpdated {
+                    epoch,
+                    revision,
+                    map,
+                })) if epoch == self.session_epoch
+                    && revision == self.input.track.geometry_revision =>
+                {
+                    self.native_map = Some(map);
+                    self.refresh_geometry_markers();
+                }
+                Some(Ok(WorkerResult::MappingUpdated { .. })) => {}
+                Some(Ok(WorkerResult::OfficialLap(result)))
+                    if result.epoch == self.session_epoch =>
+                {
+                    if self.pending_official_laps.len() < 16 {
+                        self.pending_official_laps.push_back(result);
+                    } else {
+                        eprintln!("EVO official lap result queue overflow");
+                    }
+                }
+                Some(Ok(WorkerResult::OfficialLap(_))) => {}
                 Some(Ok(WorkerResult::OpenBootstrap {
                     epoch,
                     source_revision,
@@ -400,12 +439,45 @@ impl Evo {
                         EVO_FALLBACK_SECTORS.to_vec()
                     };
                     self.input.track.sectors.clone_from(&self.active_sectors);
-                    self.last_quality_pct = None;
                 }
                 Some(Ok(WorkerResult::OpenBootstrap { .. })) => {}
                 Some(Err(TryRecvError::Empty | TryRecvError::Disconnected)) | None => break,
             }
         }
+    }
+
+    fn refresh_geometry_markers(&mut self) {
+        if self.open_route {
+            self.input.track.geometry_sector_starts = None;
+            return;
+        }
+        let markers = self
+            .native_model
+            .as_ref()
+            .filter(|model| model.sector_model_confirmed)
+            .zip(
+                self.native_map
+                    .as_ref()
+                    .filter(|map| map.geometry_revision == self.input.track.geometry_revision),
+            )
+            .and_then(|(model, map)| {
+                std::iter::once(model.origin)
+                    .chain(model.raw_boundaries.iter().copied())
+                    .map(|raw| geometry_mapping::query(map, raw))
+                    .collect::<Option<Vec<_>>>()
+            })
+            .unwrap_or_default();
+        self.input.track.geometry_sector_starts = Some(markers);
+    }
+
+    fn publish_pending_official(&mut self, now: f64) -> bool {
+        let Some(result) = self.pending_official_laps.pop_front() else {
+            return false;
+        };
+        self.input.t = now.max(self.input.t + 0.000_001);
+        self.input.player.correction_only = true;
+        self.input.player.official_lap = Some(result);
+        true
     }
 
     fn flush_outline_messages(&mut self) {
@@ -430,27 +502,50 @@ impl Evo {
         }
     }
 
-    fn apply(&mut self, now: f64, p: Physics, g: Graphics, s: Static) {
+    fn break_native_continuity(&mut self) {
+        if !self.native_interrupted {
+            self.learner.reject_current_lap();
+            if let Some(worker) = &self.worker {
+                worker.invalidate_lap(self.session_epoch);
+            }
+            self.native_interrupted = true;
+        }
+        self.last_native_npos = None;
+        self.last_native_time = None;
+        self.last_native_world = None;
+        self.outline_previous_sample = None;
+        self.outline_previous_packet = None;
+        self.reverse_progress = 0.0;
+    }
+
+    fn apply(&mut self, now: f64, p: Physics, g: Graphics, s: Static) -> bool {
+        let Some(native_npos) = g.normalized_lap_position.map(f64::from) else {
+            self.break_native_continuity();
+            return false;
+        };
+        self.native_interrupted = false;
+        self.input.player.correction_only = false;
+        self.input.player.official_lap = None;
         self.input.t = now;
         let laps = g.total_lap_count.max(0) as u32;
-        let session_lap = g.current_session_lap.max(0) as u32;
         let kind = session_kind(&s.session_name);
         let key = EvoTrackKey::new(&s.track, &s.configuration, f64::from(s.track_length));
         let track_changed = self.track_name != s.track
             || self.track_configuration != s.configuration
             || self.track_key != key;
         let lap_counter_reset = self.last_laps.is_some_and(|previous| laps < previous);
-        let session_lap_reset = self
-            .last_session_lap
-            .is_some_and(|previous| previous > session_lap && session_lap <= 1);
         let new_session = !self.session_started
             || track_changed
             || self.session_name != s.session_name
             || self.session_kind != kind
-            || lap_counter_reset
-            || session_lap_reset;
+            || lap_counter_reset;
 
         if new_session {
+            let next_model = if track_changed {
+                None
+            } else {
+                self.pending_native_model.take()
+            };
             self.pending_outline = None;
             self.pending_candidate = None;
             self.pending_open = None;
@@ -491,6 +586,13 @@ impl Evo {
                 self.outline_history = CandidateHistory::default();
             }
             self.session_epoch = self.session_epoch.wrapping_add(1);
+            self.native_model = None;
+            self.native_basis_epoch = self.native_basis_epoch.wrapping_add(1);
+            self.last_native_time = None;
+            self.last_native_world = None;
+            self.pending_native_model = None;
+            self.pending_official_laps.clear();
+            self.native_map = None;
             self.session_started = true;
             self.track_key.clone_from(&key);
             self.track_name.clone_from(&s.track);
@@ -500,24 +602,40 @@ impl Evo {
             let configuration = s.configuration.to_ascii_lowercase();
             self.open_route =
                 configuration.contains("touristenfahrten") || configuration.contains("tourist");
-            if track_changed {
-                self.active_sectors = if self.open_route {
-                    vec![0.0]
-                } else {
-                    EVO_FALLBACK_SECTORS.to_vec()
-                };
-            }
+            self.native_model = if self.open_route {
+                None
+            } else {
+                next_model.or_else(|| {
+                    let root = self.track_cache.as_ref()?;
+                    let request = SessionRequest {
+                        epoch: self.session_epoch,
+                        key: key.clone()?,
+                        track_name: s.track.clone(),
+                        track_length_m: f64::from(s.track_length),
+                    };
+                    load_native_model(root, &request)
+                })
+            };
+            self.active_sectors = if self.open_route {
+                vec![0.0]
+            } else {
+                self.native_model
+                    .as_ref()
+                    .filter(|model| model.sector_model_confirmed)
+                    .map_or_else(
+                        || EVO_FALLBACK_SECTORS.to_vec(),
+                        |model| model.starts.clone(),
+                    )
+            };
             self.selection_open = laps == 0 && g.lap_time_ms <= 1_000;
             self.learner = ObservedLearner::new();
             self.last_laps = None;
-            self.last_session_lap = None;
-            self.last_position = None;
-            self.last_quality_pct = None;
-            self.last_quality_seconds = now;
+            self.last_native_npos = None;
             self.reverse_progress = 0.0;
             self.outline_sample_at = -1.0;
             self.outline_started = g.lap_time_ms <= 1_000 && !g.is_in_pit_lane;
             self.outline_outlap = g.is_in_pit_lane;
+            self.outline_uncounted_reset = None;
             self.outline_last_pit = g.is_in_pit_lane;
             self.outline_all_solo = g.active_cars == 1;
             self.last_open_clock = g.lap_time_ms;
@@ -526,11 +644,15 @@ impl Evo {
             self.outline_previous_packet = None;
             self.outline_stalled_seconds = 0.0;
             self.outline_stationary_seconds = 0.0;
-            self.lap_distance = 0.0;
             self.input.track = Track {
                 name: s.track.clone(),
                 length: f64::from(s.track_length),
                 sectors: self.active_sectors.to_vec(),
+                geometry_sector_starts: if self.open_route {
+                    None
+                } else {
+                    Some(Vec::new())
+                },
                 closed: !self.open_route,
                 ..Track::default()
             };
@@ -538,6 +660,12 @@ impl Evo {
                 self.learner.adopt(&track, valid);
                 self.input.track = track;
             }
+            self.input.track.sectors.clone_from(&self.active_sectors);
+            self.input.track.geometry_sector_starts = if self.open_route {
+                None
+            } else {
+                Some(Vec::new())
+            };
             self.input.session.generation = self.session_epoch;
             if self.live_learning && self.selected_active {
                 if let Some(key) = key.as_ref() {
@@ -564,6 +692,8 @@ impl Evo {
         // The session lap follows the leader in races; total_lap_count follows the player.
         self.input.session.current_lap = if kind == SessionKind::Race {
             (g.current_session_lap > 0 && g.total_lap_count >= 0).then_some(laps.saturating_add(1))
+        } else if kind == SessionKind::Practice {
+            (g.total_lap_count >= 0).then_some(laps.saturating_add(1))
         } else {
             u32::try_from(g.current_session_lap)
                 .ok()
@@ -579,6 +709,26 @@ impl Evo {
             .flatten();
         self.input.session.name.clone_from(&s.session_name);
         self.apply_worker_results();
+        let [x, _, z] = g.car_coordinates[0];
+        let player_located = g.active_cars > 0
+            && [x, z].into_iter().all(f32::is_finite)
+            && x.abs() < 100_000.0
+            && z.abs() < 100_000.0;
+        let world_jump = self
+            .last_native_world
+            .zip(player_located.then_some((x, z)))
+            .zip(self.last_native_time)
+            .is_some_and(|((old, new), time)| {
+                let distance = f64::from((new.0 - old.0).hypot(new.1 - old.1));
+                let dt = (now - time).max(0.0);
+                !distance.is_finite()
+                    || distance > 100.0
+                    || distance
+                        > (3.0 * f64::from(p.speed_kmh.max(0.0) / 3.6) * dt + 15.0).max(30.0)
+            });
+        if world_jump {
+            self.break_native_continuity();
+        }
         self.flush_outline_messages();
         self.input.session.time_remaining =
             (g.session_time_left_ms >= 0).then_some(g.session_time_left_ms as f64 / 1000.0);
@@ -697,11 +847,34 @@ impl Evo {
             self.outline_stalled_seconds = 0.0;
             self.outline_stationary_seconds = 0.0;
             self.reverse_progress = 0.0;
-            self.last_quality_pct = None;
-            self.last_position = None;
+        }
+        if !self.open_route
+            && self.outline_outlap
+            && !g.is_in_pit_lane
+            && self.last_laps == Some(laps)
+            && self.last_open_clock > g.lap_time_ms + 1_000
+        {
+            self.learner.reset_capture();
+            self.outline_started = true;
+            self.outline_outlap = false;
+            self.outline_uncounted_reset = Some(now);
+            self.outline_sample_at = -1.0;
+            self.outline_previous_sample = None;
+            self.outline_previous_packet = None;
+            self.outline_stalled_seconds = 0.0;
+            self.outline_stationary_seconds = 0.0;
+            self.reverse_progress = 0.0;
+            self.outline_all_solo = g.active_cars == 1;
         }
         if let Some(previous) = self.last_laps {
-            if laps > previous {
+            if laps > previous
+                && self
+                    .outline_uncounted_reset
+                    .is_some_and(|at| now - at <= 3.0)
+            {
+                self.outline_uncounted_reset = None;
+            } else if laps > previous {
+                self.outline_uncounted_reset = None;
                 if self.outline_previous_packet == Some(p.packet) {
                     self.learner.reject_current_lap();
                 }
@@ -762,8 +935,6 @@ impl Evo {
                             self.learner.outline_valid,
                         ));
                     }
-                    self.last_quality_pct = None;
-                    self.last_quality_seconds = now;
                 }
                 if let Some(candidate) = candidate
                     && self.worker.is_some()
@@ -775,7 +946,6 @@ impl Evo {
                     ));
                 }
                 self.flush_outline_messages();
-                self.lap_distance = 0.0;
                 self.reverse_progress = 0.0;
                 self.outline_started = g.last_lap_time_ms > 0 && !g.is_in_pit_lane;
                 self.outline_outlap = g.is_in_pit_lane;
@@ -785,13 +955,8 @@ impl Evo {
                 self.outline_previous_packet = None;
                 self.outline_stalled_seconds = 0.0;
                 self.outline_stationary_seconds = 0.0;
-                self.last_position = None;
             } else if laps < previous {
                 self.learner = ObservedLearner::new();
-                self.lap_distance = 0.0;
-                self.last_position = None;
-                self.last_quality_pct = None;
-                self.last_quality_seconds = now;
             }
         }
         let count = usize::from(g.active_cars).max(1);
@@ -847,42 +1012,38 @@ impl Evo {
         }
         self.input.player.car = 0;
 
-        let [x, _, z] = g.car_coordinates[0];
-        let player_located = self.input.cars[0].located;
-        let fallback_pct =
-            (self.lap_distance / s.track_length.max(1.0) as f64).clamp(0.0, 0.999_999);
-        let quality_projection = if self.learner.outline_valid && player_located {
-            let dt = (now - self.last_quality_seconds).clamp(0.0, 0.25);
-            let maximum_progress_delta = 0.004
-                + f64::from(p.speed_kmh / 3.6) * dt * 3.0 / f64::from(s.track_length.max(1.0));
-            project_to_track_quality(
-                &self.input.track,
-                x,
-                z,
-                self.last_quality_pct,
-                maximum_progress_delta,
-            )
-        } else {
-            None
-        };
-        if let (Some(previous), Some((current, distance))) =
-            (self.last_quality_pct, quality_projection)
-            && distance <= 30.0
-        {
+        let continuous = self
+            .last_native_npos
+            .zip(self.last_native_time)
+            .is_some_and(|(previous, time)| {
+                let dt = now - time;
+                let delta = if self.open_route {
+                    native_npos - previous
+                } else {
+                    signed_progress_delta(previous, native_npos)
+                };
+                dt > 0.0
+                    && dt <= 0.25
+                    && (0.0..=0.025).contains(&delta)
+                    && !g.is_in_pit_lane
+                    && g.is_valid_lap
+            });
+        if let Some(previous) = self.last_native_npos {
             let delta = if self.open_route {
-                current - previous
+                native_npos - previous
             } else {
-                signed_progress_delta(previous, current)
+                signed_progress_delta(previous, native_npos)
             };
-            self.reverse_progress = if delta < 0.0 {
-                self.reverse_progress - delta
-            } else {
-                0.0
-            };
-            if self.reverse_progress > 0.005 {
+            if delta < 0.0 {
+                self.reverse_progress -= delta;
+            }
+            if self.reverse_progress * f64::from(s.track_length) > 2.0 {
                 self.learner.reject_current_lap();
             }
         }
+        self.last_native_npos = Some(native_npos);
+        self.last_native_time = Some(now);
+        self.last_native_world = player_located.then_some((x, z));
         if self.open_route && self.outline_last_pit && !g.is_in_pit_lane {
             self.learner.reset_capture();
             self.outline_outlap = false;
@@ -950,35 +1111,28 @@ impl Evo {
             self.outline_previous_sample = Some((now, g.lap_time_ms, x, z));
             self.outline_previous_packet = Some(p.packet);
         }
-        if player_located {
-            let position = (x, z);
-            if let Some(previous) = self.last_position {
-                let distance = (position.0 - previous.0).hypot(position.1 - previous.1) as f64;
-                if distance.is_finite() && distance < 100.0 {
-                    self.lap_distance += distance;
+        let phase = if !self.open_route {
+            self.native_model.as_ref().map_or(native_npos, |model| {
+                if native_npos == 1.0 && model.origin == 0.0 {
+                    1.0
+                } else {
+                    (native_npos - model.origin).rem_euclid(1.0)
                 }
-            }
-            self.last_position = Some(position);
-            let map_pct = project_to_track(&self.input.track, x, z);
-            let pct = quality_projection
-                .map(|(projected_pct, _)| projected_pct)
-                .or(self.last_quality_pct)
-                .or(map_pct)
-                .unwrap_or(fallback_pct);
-            if let Some((projected_pct, _)) = quality_projection {
-                self.last_quality_pct = Some(projected_pct);
-                self.last_quality_seconds = now;
-            } else {
-                self.last_quality_pct = None;
-                self.last_quality_seconds = now;
-            }
-            self.input.cars[0].pct = pct;
-            self.input.player.sector = sector_at(pct, &self.active_sectors);
+            })
         } else {
-            self.last_position = None;
-            self.last_quality_pct = None;
-            self.last_quality_seconds = now;
-        }
+            native_npos
+        };
+        self.input.cars[0].pct = phase;
+        self.input.player.sector = sector_at(phase, &self.active_sectors);
+        self.input.player.evo_timing = (!self.open_route).then(|| EvoTiming {
+            origin_confirmed: self.native_model.is_some(),
+            sectors_confirmed: self
+                .native_model
+                .as_ref()
+                .is_some_and(|model| model.sector_model_confirmed),
+            continuous,
+            basis_epoch: self.native_basis_epoch,
+        });
 
         if self.live_learning
             && self.selected_active
@@ -987,7 +1141,7 @@ impl Evo {
         {
             worker.sample(TelemetrySample {
                 epoch: self.session_epoch,
-                reference_revision: self.input.track.geometry_revision,
+                native_npos,
                 closed: self.input.track.closed,
                 seconds: now,
                 lap_counter: laps,
@@ -999,25 +1153,23 @@ impl Evo {
                 speed_mps: p.speed_kmh / 3.6,
                 track_length_m: s.track_length,
                 position: player_located.then_some((x, z)),
-                projected_pct: quality_projection.map(|(pct, _)| pct),
-                projection_distance_m: quality_projection.map(|(_, distance)| distance),
             });
             self.last_worker_sample = now;
         }
         self.last_laps = Some(laps);
-        self.last_session_lap = Some(session_lap);
         self.last_open_clock = g.lap_time_ms;
         self.last_open_completed = g.last_lap_time_ms;
 
-        self.input.session.lap_remaining = if self.input.session.kind == SessionKind::Race
-            && g.total_session_laps > 0
-            && g.current_session_lap > 0
-        {
-            let laps = g.total_session_laps - g.current_session_lap + 1;
-            Some((laps as f64 - self.input.cars[0].pct).max(0.0))
-        } else {
-            None
-        };
+        self.input.session.lap_remaining =
+            if self.input.session.kind == SessionKind::Race && g.total_session_laps > 0 {
+                Some(
+                    (f64::from(g.total_session_laps) - f64::from(laps) - self.input.cars[0].pct)
+                        .max(0.0),
+                )
+            } else {
+                None
+            };
+        true
     }
 }
 
@@ -1069,26 +1221,40 @@ impl GameAdapter for Evo {
         let active = decoded.as_ref().is_some_and(|(_, g, _)| g.status == 2)
             && self.last_packet.is_some()
             && now - self.last_change < 3.0;
-        if !active && now - self.last_change >= 3.0 {
+        let paused = decoded.as_ref().is_some_and(|(_, g, _)| g.status == 3);
+        if !active {
+            self.break_native_continuity();
+        }
+        if !active && !paused && now - self.last_change >= 3.0 {
             self.pages = None;
             self.last_packet = None;
         }
-        if active != self.connected {
-            self.connected = active;
-            if !active {
+        let connected = active || paused;
+        if connected != self.connected {
+            self.connected = connected;
+            if !connected {
                 self.stop_worker();
             }
-            return AdapterEvent::Connection(if active {
+            return AdapterEvent::Connection(if connected {
                 Connection::Connected
             } else {
                 Connection::WaitingForGame
             });
         }
+        if connected {
+            self.apply_worker_results();
+            if self.publish_pending_official(now) {
+                return AdapterEvent::Updated;
+            }
+        }
         let Some((p, g, s)) = decoded.filter(|_| active) else {
             return AdapterEvent::Idle;
         };
-        self.apply(now, p, g, s);
-        AdapterEvent::Updated
+        if self.apply(now, p, g, s) {
+            AdapterEvent::Updated
+        } else {
+            AdapterEvent::Idle
+        }
     }
 }
 
@@ -1137,6 +1303,8 @@ pub struct Graphics {
     pub fuel_per_lap: f32,
     pub fuel_laps_left: f32,
     pub total_lap_count: i32,
+    /// Native normalized lap position from Graphics offset 1244, when valid.
+    pub normalized_lap_position: Option<f32>,
     /// Most recently completed lap, in milliseconds.
     pub last_lap_time_ms: i32,
     /// Session best lap, in milliseconds.
@@ -1202,6 +1370,8 @@ impl Graphics {
             fuel_per_lap: f(bytes, 3856).unwrap_or(0.0),
             fuel_laps_left: f(bytes, 3860).unwrap_or(0.0),
             total_lap_count: i(bytes, 2384).unwrap_or(0),
+            normalized_lap_position: f(bytes, NPOS_OFFSET)
+                .filter(|v| v.is_finite() && (0.0..=1.0).contains(v)),
             last_lap_time_ms: i(bytes, 2396).unwrap_or(0),
             best_lap_time_ms: i(bytes, 2400).unwrap_or(0),
             current_position: u(bytes, 2388).unwrap_or(0),
@@ -1385,6 +1555,200 @@ mod tests {
     use super::*;
 
     #[test]
+    fn graphics_native_progress_decodes_only_offset_1244_and_rejects_invalid_values() {
+        let mut bytes = vec![0u8; 8192];
+        bytes[1240..1244].copy_from_slice(&0.11_f32.to_le_bytes());
+        bytes[1248..1252].copy_from_slice(&0.89_f32.to_le_bytes());
+        for value in [0.0_f32, 0.3725, 1.0] {
+            bytes[1244..1248].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                Graphics::decode(&bytes).unwrap().normalized_lap_position,
+                Some(value)
+            );
+        }
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.01, 1.01] {
+            bytes[1244..1248].copy_from_slice(&value.to_le_bytes());
+            assert_eq!(
+                Graphics::decode(&bytes).unwrap().normalized_lap_position,
+                None
+            );
+        }
+        assert_eq!(
+            Graphics::decode(&bytes[..1247])
+                .unwrap()
+                .normalized_lap_position,
+            None
+        );
+    }
+
+    #[test]
+    fn native_progress_needs_no_outline_or_world_position_and_bad_samples_are_idle() {
+        let mut evo = Evo::new(None);
+        let physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        graphics.status = 2;
+        graphics.normalized_lap_position = Some(0.3725);
+        graphics.active_cars = 0;
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 4000.0,
+        };
+        assert!(evo.apply(1.0, physics, graphics.clone(), metadata.clone()));
+        assert!((evo.input.cars[0].pct - 0.3725).abs() < 1e-6);
+        assert!(evo.input.track.x.is_empty());
+        assert!(!evo.input.cars[0].located);
+        let before = format!("{:?}", evo.input);
+        graphics.normalized_lap_position = None;
+        assert!(!evo.apply(2.0, physics, graphics.clone(), metadata.clone()));
+        assert_eq!(format!("{:?}", evo.input), before);
+        graphics.normalized_lap_position = Some(0.41);
+        assert!(evo.apply(3.0, physics, graphics, metadata));
+        assert!((evo.input.cars[0].pct - 0.41).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pending_official_update_does_not_change_physical_telemetry() {
+        let mut evo = Evo::new(None);
+        evo.input.t = 10.0;
+        evo.input.player.lap_time = 8.0;
+        evo.input.cars[0].pct = 0.37;
+        evo.pending_official_laps
+            .push_back(crate::input::OfficialLapResult {
+                epoch: 1,
+                completed_laps: 2,
+                lap_ms: 100_000,
+                sector_ms: vec![40_000, 60_000],
+                fingerprint: 4,
+            });
+        assert!(evo.publish_pending_official(10.0));
+        assert!(evo.input.t > 10.0);
+        assert_eq!(evo.input.player.lap_time, 8.0);
+        assert_eq!(evo.input.cars[0].pct, 0.37);
+        assert!(evo.input.player.correction_only);
+        assert!(!evo.publish_pending_official(10.0));
+    }
+
+    #[test]
+    fn cached_origin_rotates_player_progress_across_the_native_seam() {
+        let mut evo = Evo::new(None);
+        let physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        graphics.status = 2;
+        graphics.normalized_lap_position = Some(0.99);
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 4000.0,
+        };
+        assert!(evo.apply(1.0, physics, graphics.clone(), metadata.clone()));
+        evo.native_model = Some(NativeSectorModel {
+            origin: 0.023,
+            raw_boundaries: vec![0.35, 0.68],
+            starts: vec![0.0, 0.327, 0.657],
+            sector_model_confirmed: true,
+        });
+        evo.active_sectors = evo.native_model.as_ref().unwrap().starts.clone();
+        graphics.normalized_lap_position = Some(0.001);
+        assert!(evo.apply(1.1, physics, graphics, metadata));
+        assert!((evo.input.cars[0].pct - 0.978).abs() < 1e-6);
+        assert_eq!(evo.input.cars[0].laps, 0);
+        assert_eq!(evo.input.player.sector, 2);
+    }
+
+    #[test]
+    fn learned_model_waits_until_next_session() {
+        let mut evo = Evo::new(None);
+        let physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        graphics.status = 2;
+        graphics.is_valid_lap = true;
+        graphics.lap_time_ms = 99_800;
+        graphics.last_lap_time_ms = 100_000;
+        graphics.normalized_lap_position = Some(0.99);
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 4000.0,
+        };
+        assert!(evo.apply(0.0, physics, graphics.clone(), metadata.clone()));
+        evo.pending_native_model = Some(NativeSectorModel {
+            origin: 0.023,
+            raw_boundaries: Vec::new(),
+            starts: EVO_FALLBACK_SECTORS.to_vec(),
+            sector_model_confirmed: false,
+        });
+        graphics.total_lap_count = 1;
+        graphics.lap_time_ms = 99_900;
+        graphics.normalized_lap_position = Some(0.999);
+        assert!(evo.apply(0.1, physics, graphics.clone(), metadata.clone()));
+        assert!(evo.native_model.is_none());
+        graphics.lap_time_ms = 50;
+        graphics.normalized_lap_position = Some(0.024);
+        assert!(evo.apply(0.2, physics, graphics.clone(), metadata.clone()));
+        assert!(evo.native_model.is_none());
+        assert_eq!(evo.input.track.sectors, EVO_FALLBACK_SECTORS);
+        graphics.total_lap_count = 0;
+        assert!(evo.apply(0.3, physics, graphics, metadata));
+        assert!(evo.native_model.is_some());
+        assert!((evo.input.cars[0].pct - 0.001).abs() < 1e-5);
+    }
+
+    #[test]
+    fn initial_cached_outline_is_adopted_after_mid_lap_attachment() {
+        let mut evo = Evo::new(None);
+        let key = EvoTrackKey::new("Test", "GP", 3141.0).unwrap();
+        let request = SessionRequest {
+            epoch: 4,
+            key: key.clone(),
+            track_name: "Test".into(),
+            track_length_m: 3141.0,
+        };
+        let worker = EvoLearningWorker::spawn(
+            std::env::temp_dir().join("opensimhud-missing-evo-log"),
+            None,
+        );
+        worker.start_session(request.clone());
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        while worker.try_result().is_err() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let track = Track {
+            name: "Test".into(),
+            length: 3141.0,
+            x: (0..1000)
+                .map(|i| (i as f32 * std::f32::consts::TAU / 1000.0).cos() * 500.0)
+                .collect(),
+            y: (0..1000)
+                .map(|i| (i as f32 * std::f32::consts::TAU / 1000.0).sin() * 500.0)
+                .collect(),
+            sectors: EVO_FALLBACK_SECTORS.to_vec(),
+            geometry_revision: 1,
+            ..Track::default()
+        };
+        assert!(worker.save_outline(key, track, true).is_ok());
+        worker.start_session(request);
+        evo.worker = Some(worker);
+        evo.session_epoch = 4;
+        evo.selection_open = false;
+        while evo.input.track.x.is_empty() && Instant::now() < deadline {
+            evo.apply_worker_results();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(evo.input.track.x.len(), 1000);
+    }
+
+    #[test]
     fn graphics_decodes_player_car_model() {
         let mut bytes = [0; 8192];
         bytes[3086..3098].copy_from_slice(b"Ferrari SF25");
@@ -1518,7 +1882,7 @@ mod tests {
         graphics.total_session_laps = 20;
         graphics.current_session_lap = 3;
         evo.apply(1.0, physics, graphics, metadata);
-        assert_eq!(evo.input.session.current_lap, Some(3));
+        assert_eq!(evo.input.session.current_lap, Some(7));
         assert_eq!(evo.input.session.fixed_total_laps, None);
     }
 

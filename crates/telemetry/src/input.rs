@@ -46,6 +46,27 @@ pub struct SessionInput {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct EvoTiming {
+    /// The native coordinate is rotated to a confirmed timing origin.
+    pub origin_confirmed: bool,
+    /// Sector boundaries have independently confirmed native observations.
+    pub sectors_confirmed: bool,
+    /// This sample is continuous with the previous accepted telemetry sample.
+    pub continuous: bool,
+    /// Changes whenever the active native coordinate basis changes.
+    pub basis_epoch: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct OfficialLapResult {
+    pub epoch: u64,
+    pub completed_laps: u32,
+    pub lap_ms: u32,
+    pub sector_ms: Vec<u32>,
+    pub fingerprint: u64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct PlayerInput {
     /// Index of the player's car in `Input::cars`.
     pub car: usize,
@@ -86,6 +107,11 @@ pub struct PlayerInput {
     /// The game's own live delta to the best lap, seconds, when it has one. Core uses it
     /// instead of its own so the overlay matches the in-game delta.
     pub delta: Option<f64>,
+    /// EVO-only timing trust; absent for other adapters.
+    pub evo_timing: Option<EvoTiming>,
+    /// One-shot EVO log result; correction-only updates do not represent telemetry.
+    pub official_lap: Option<OfficialLapResult>,
+    pub correction_only: bool,
 }
 
 #[derive(Debug, Clone, Default)]

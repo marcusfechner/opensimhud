@@ -127,6 +127,10 @@ pub struct Track {
     pub length: f64,
     /// Lap fraction where each sector starts; the first is always 0.
     pub sectors: Vec<f64>,
+    /// Measured-outline positions of official timing boundaries. None keeps the existing
+    /// game-defined sector positions; an empty vector hides unavailable EVO timing markers.
+    #[serde(default)]
+    pub geometry_sector_starts: Option<Vec<f64>>,
     /// Outline in world-space meters. ACC uses game progress bins; EVO uses measured distance.
     /// Empty until an outline is known.
     pub x: Vec<f32>,
@@ -149,6 +153,7 @@ impl Default for Track {
             name: String::new(),
             length: 0.0,
             sectors: Vec::new(),
+            geometry_sector_starts: None,
             x: Vec::new(),
             y: Vec::new(),
             closed: true,
@@ -311,6 +316,16 @@ pub struct Lap {
     pub valid: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export)]
+pub enum SectorSource {
+    #[default]
+    Estimated,
+    Native,
+    Official,
+}
+
 /// One completed lap of the player.
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -320,6 +335,7 @@ pub struct LapEntry {
     pub lap: u32,
     pub time: f64,
     pub sectors: Vec<f64>,
+    pub sector_source: SectorSource,
     /// Per sector: driven clean, so it counts towards the best sectors.
     pub clean: Vec<bool>,
     pub valid: bool,

@@ -155,6 +155,7 @@ impl<R: Read + Send> GameAdapter for Replay<R> {
             })();
             match decoded {
                 Ok((_, Some(g), _)) if g.status != 2 => {
+                    self.evo.break_native_continuity();
                     self.last_seen = r.seconds;
                     self.connected = false;
                     updated = false;
@@ -163,8 +164,7 @@ impl<R: Read + Send> GameAdapter for Replay<R> {
                     self.last_seen = r.seconds;
                     self.connected = g.status == 2;
                     if self.connected {
-                        self.evo.apply(r.seconds, p, g, s);
-                        updated = true;
+                        updated |= self.evo.apply(r.seconds, p, g, s);
                     }
                 }
                 _ => {
@@ -208,6 +208,102 @@ impl<R: Read + Send> GameAdapter for Replay<R> {
 mod tests {
     use super::*;
     use crate::adapters::outline::{OutlineCandidate, RouteTopology, SamplingDomain};
+
+    #[test]
+    #[ignore = "requires the locally supplied Fuji practice recording"]
+    fn fuji_uncounted_outlap_starts_first_valid_outline_and_lap() {
+        let path = std::env::var_os("OPENSIMHUD_FUJI_RECORDING").expect("set recording path");
+        let mut replay = Replay::stepped(std::fs::File::open(path).unwrap(), 0.1).unwrap();
+        let mut session = crate::core::Session::new(Game::Evo, replay.capabilities());
+        while !replay.finished() {
+            replay.poll();
+            session.update(replay.input());
+            if session
+                .state
+                .player
+                .log
+                .last()
+                .is_some_and(|lap| lap.lap == 1)
+            {
+                let lap = session.state.player.log.last().unwrap();
+                assert!(lap.valid && !lap.pit);
+                assert!(!replay.input().track.x.is_empty());
+                return;
+            }
+        }
+        panic!("first Fuji lap was not logged: {:?}", replay.error);
+    }
+
+    #[test]
+    #[ignore = "requires a locally supplied EVO recording"]
+    fn recording_provisional_delta_diagnostic() {
+        let path = std::env::var_os("OPENSIMHUD_EVO_RECORDING").expect("set recording path");
+        let mut replay = Replay::stepped(std::fs::File::open(path).unwrap(), 0.1).unwrap();
+        let mut session = crate::core::Session::new(Game::Evo, replay.capabilities());
+        let mut previous = 0;
+        while !replay.finished() {
+            replay.poll();
+            session.update(replay.input());
+            let laps = replay.input().cars.first().map_or(0, |car| car.laps);
+            if laps > previous {
+                println!(
+                    "lap {laps}: best={} predicted={} delta={}",
+                    session.state.player.lap.best,
+                    session.state.player.lap.predicted,
+                    session.state.player.lap.delta
+                );
+            }
+            previous = laps;
+        }
+        assert!(replay.error.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a locally supplied EVO recording"]
+    fn recording_finish_line_sector_delta_diagnostic() {
+        let path = std::env::var_os("OPENSIMHUD_EVO_RECORDING").expect("set recording path");
+        let mut replay = Replay::stepped(std::fs::File::open(path).unwrap(), 0.1).unwrap();
+        let mut session = crate::core::Session::new(Game::Evo, replay.capabilities());
+        let mut previous_laps = 0;
+        let mut max_s3: f64 = 0.0;
+        let mut samples = 0;
+        while !replay.finished() {
+            replay.poll();
+            let mut input = replay.input().clone();
+            if let Some(timing) = &mut input.player.evo_timing {
+                timing.origin_confirmed = true;
+                timing.sectors_confirmed = true;
+            }
+            session.update(&input);
+            let lap = &session.state.player.lap;
+            if let Some(Some(delta)) = lap.sector_deltas.get(2) {
+                max_s3 = max_s3.max(delta.abs());
+                samples += 1;
+            }
+            let laps = replay
+                .input()
+                .cars
+                .iter()
+                .find(|car| car.is_player)
+                .map_or(0, |car| car.laps);
+            if laps > previous_laps {
+                println!(
+                    "t={:.1} lap={} s3_samples={} max_abs_s3={:.3} delta={:.3} s3={:?} last_s3={:?}",
+                    replay.clock(),
+                    laps,
+                    samples,
+                    max_s3,
+                    lap.delta,
+                    lap.sector_deltas.get(2),
+                    lap.last_sector_deltas.get(2)
+                );
+                max_s3 = 0.0;
+                samples = 0;
+            }
+            previous_laps = laps;
+        }
+        assert!(replay.error.is_none());
+    }
 
     #[test]
     #[ignore = "requires the locally supplied Touristenfahrten recording"]
@@ -321,6 +417,41 @@ mod tests {
         }
         assert!(replay.error.is_none());
         assert!(saw_outline, "recording should produce at least one outline");
+    }
+
+    #[test]
+    #[ignore = "requires the locally supplied EVO edge-case recording"]
+    fn edge_case_recording_preserves_lap_validity_and_best() {
+        let path = std::env::var_os("OPENSIMHUD_EVO_EDGE_RECORDING").expect("set recording path");
+        let mut replay = Replay::stepped(std::fs::File::open(path).unwrap(), 0.1).unwrap();
+        let mut session = crate::core::Session::new(Game::Evo, replay.capabilities());
+        while !replay.finished() {
+            replay.poll();
+            session.update(replay.input());
+        }
+        assert!(replay.error.is_none());
+        let expected_times = [
+            96.114, 94.914, 94.764, 110.445, 111.567, 95.784, 94.314, 93.546,
+        ];
+        let expected_valid = [true, true, true, false, false, true, false, true];
+        let expected_pit = [false, false, false, true, true, false, false, false];
+        assert_eq!(session.state.player.log.len(), expected_times.len());
+        for (index, lap) in session.state.player.log.iter().enumerate() {
+            assert!((lap.time - expected_times[index]).abs() < 0.001);
+            assert_eq!(lap.valid, expected_valid[index], "lap {}", index + 1);
+            assert_eq!(lap.pit, expected_pit[index], "lap {}", index + 1);
+        }
+        assert!((session.state.player.lap.best - 93.546).abs() < 0.001);
+        assert!(
+            session
+                .state
+                .player
+                .lap
+                .best_sectors
+                .iter()
+                .all(|&time| time == 0.0),
+            "unconfirmed native thirds must not become best sectors"
+        );
     }
 
     #[test]

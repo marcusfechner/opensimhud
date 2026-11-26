@@ -8,6 +8,9 @@ import type { ViewCar, ViewState, ViewTrack } from "../view";
 
 interface Geometry {
   n: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
   closed: boolean;
   sx: Float32Array;
   sy: Float32Array;
@@ -62,7 +65,7 @@ HUD.register("trackmap", {
       const sx = new Float32Array(n), sy = new Float32Array(n);
       for (let i = 0; i < n; i++) { sx[i] = track.x[i] * sc + ox; sy[i] = track.y[i] * sc + oy; }
 
-      const pathRange = (a: number, b: number) => {
+      const pathRange = (a: number, b: number, whole = false) => {
         if (!track.closed) {
           const p = new Path2D();
           const i0 = Math.min(n - 1, Math.floor(a * (n - 1)));
@@ -71,18 +74,25 @@ HUD.register("trackmap", {
           for (let i = i0 + 1; i <= i1; i++) p.lineTo(sx[i], sy[i]);
           return p;
         }
-        // a, b: pct (0..1), wraps around
+        // Work on an unwrapped forward arc; interpolate both endpoints.
         const p = new Path2D();
-        const i0 = Math.floor(a * n), i1 = Math.floor(b * n);
-        const count = ((i1 - i0 + n) % n) || n;
-        p.moveTo(sx[i0 % n], sy[i0 % n]);
-        for (let k = 1; k <= count; k++) { const i = (i0 + k) % n; p.lineTo(sx[i], sy[i]); }
+        const end = whole ? a + 1 : b < a ? b + 1 : b;
+        const point = (fraction: number) => {
+          const f = fraction * n, base = Math.floor(f), t = f - base;
+          const i = ((base % n) + n) % n, j = (i + 1) % n;
+          return [sx[i] + (sx[j] - sx[i]) * t, sy[i] + (sy[j] - sy[i]) * t] as const;
+        };
+        const start = point(a);
+        p.moveTo(start[0], start[1]);
+        for (let i = Math.floor(a * n) + 1; i < end * n; i++) p.lineTo(sx[i % n], sy[i % n]);
+        const finish = point(end);
+        p.lineTo(finish[0], finish[1]);
         return p;
       };
-      const full = pathRange(0, track.closed ? 0 : 1);
+      const full = pathRange(0, 1, track.closed);
       if (track.closed) full.closePath();
-      const sec = track.sectors;
-      const sectorPaths = sec.map((s, k) => pathRange(s, k + 1 < sec.length ? sec[k + 1] : 1));
+      const sec = track.geometrySectorStarts ?? track.sectors;
+      const sectorPaths = sec.map((s, k) => pathRange(s, k + 1 < sec.length ? sec[k + 1] : track.closed ? sec[0] : 1, track.closed && sec.length === 1));
 
       // pit lane: offset to the inside of the main straight (positive normal = right of travel)
       const pit = new Path2D();
@@ -94,13 +104,15 @@ HUD.register("trackmap", {
         const x = sx[i] - Math.sin(hd) * offPx, y = sy[i] + Math.cos(hd) * offPx;
         if (k) pit.lineTo(x, y); else pit.moveTo(x, y);
       }
-      return { n, closed: track.closed, sx, sy, heading: track.heading, sec, full, sectorPaths, pit };
+      return { n, scale: sc, offsetX: ox, offsetY: oy, closed: track.closed, sx, sy, heading: track.heading, sec, full, sectorPaths, pit };
     }
 
     function normalAt(g: Geometry, pct: number) {
-      const i = g.closed ? Math.floor(pct * g.n) % g.n : Math.min(g.n - 1, Math.floor(Math.max(0, pct) * (g.n - 1)));
+      const f = g.closed ? pct * g.n : Math.max(0, Math.min(1, pct)) * (g.n - 1);
+      const base = Math.floor(f), i = g.closed ? base % g.n : Math.min(g.n - 1, base);
+      const j = g.closed ? (i + 1) % g.n : Math.min(i + 1, g.n - 1), t = f - base;
       const hd = g.heading[i];
-      return { x: g.sx[i], y: g.sy[i], nx: -Math.sin(hd), ny: Math.cos(hd) };
+      return { x: g.sx[i] + (g.sx[j] - g.sx[i]) * t, y: g.sy[i] + (g.sy[j] - g.sy[i]) * t, nx: -Math.sin(hd), ny: Math.cos(hd) };
     }
 
     let col: Record<string, string> = {};
@@ -150,9 +162,9 @@ HUD.register("trackmap", {
         c.lineTo(p.x + p.nx * 7, p.y + p.ny * 7);
         c.stroke();
       }
-      if (frameless) return;
+      if (frameless || (g.closed && g.sec.length === 0)) return;
       // start / finish: chequered bar
-      const sf = normalAt(g, 0);
+      const sf = normalAt(g, g.sec[0] ?? 0);
       for (let k = -4; k < 4; k++) {
         c.fillStyle = k % 2 ? "#fff" : "#111";
         c.beginPath();
@@ -182,7 +194,10 @@ HUD.register("trackmap", {
       c.textAlign = "center";
       c.textBaseline = "middle";
       for (let k = 0; k < g.sec.length; k++) {
-        const mid = (g.sec[k] + (k + 1 < g.sec.length ? g.sec[k + 1] : 1)) / 2;
+        const start = g.sec[k];
+        let end = k + 1 < g.sec.length ? g.sec[k + 1] : g.closed ? g.sec[0] : 1;
+        if (g.closed && end <= start) end += 1;
+        const mid = ((start + end) / 2) % 1;
         const p = normalAt(g, mid);
         c.fillText("S" + (k + 1), p.x - p.nx * 16, p.y - p.ny * 16);
       }
@@ -248,7 +263,13 @@ HUD.register("trackmap", {
 
       // player last so it sits on top
       const me = s.player.car;
-      posOf(g, me);
+      if (s.game === "evo") {
+        if (!me.located) return;
+        PX = me.x * g.scale + g.offsetX;
+        PY = me.y * g.scale + g.offsetY;
+      } else {
+        posOf(g, me);
+      }
       const px = PX, py = PY;
       ctx.beginPath();
       ctx.arc(px, py, 9, 0, Math.PI * 2);

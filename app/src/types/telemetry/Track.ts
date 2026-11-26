@@ -10,6 +10,11 @@ length: number,
  */
 sectors: Array<number>, 
 /**
+ * Measured-outline positions of official timing boundaries. None keeps the existing
+ * game-defined sector positions; an empty vector hides unavailable EVO timing markers.
+ */
+geometrySectorStarts: Array<number> | null, 
+/**
  * Outline in world-space meters. ACC uses game progress bins; EVO uses measured distance.
  * Empty until an outline is known.
  */

@@ -36,19 +36,24 @@ HUD.register("trackmap", {
     const sx = new Float32Array(n), sy = new Float32Array(n);
     for (let i = 0; i < n; i++) { sx[i] = track.x[i] * sc + ox; sy[i] = track.y[i] * sc + oy; }
 
-    const pathRange = (a, b) => {
-      // a, b: pct (0..1), wraps around
+    const pathRange = (a, b, whole = false) => {
       const p = new Path2D();
-      const i0 = Math.floor(a * n), i1 = Math.floor(b * n);
-      const count = ((i1 - i0 + n) % n) || n;
-      p.moveTo(sx[i0 % n], sy[i0 % n]);
-      for (let k = 1; k <= count; k++) { const i = (i0 + k) % n; p.lineTo(sx[i], sy[i]); }
+      const end = whole ? a + 1 : b < a ? b + 1 : b;
+      const point = (pct) => {
+        const f = pct * n, base = Math.floor(f), t = f - base, i = ((base % n) + n) % n, j = (i + 1) % n;
+        return [sx[i] + (sx[j] - sx[i]) * t, sy[i] + (sy[j] - sy[i]) * t];
+      };
+      const start = point(a);
+      p.moveTo(start[0], start[1]);
+      for (let i = Math.floor(a * n) + 1; i < end * n; i++) p.lineTo(sx[i % n], sy[i % n]);
+      const finish = point(end);
+      p.lineTo(finish[0], finish[1]);
       return p;
     };
-    const full = pathRange(0, 0);
+    const full = pathRange(0, 1, true);
     full.closePath();
-    const sec = track.sectors;
-    const sectorPaths = [pathRange(sec[0], sec[1]), pathRange(sec[1], sec[2]), pathRange(sec[2], 1)];
+    const sec = track.geometrySectorStarts ?? track.sectors;
+    const sectorPaths = sec.map((start, k) => pathRange(start, sec[(k + 1) % sec.length], sec.length === 1));
 
     // pit lane: offset to the inside of the main straight (positive normal = right of travel = inside here)
     const pit = new Path2D();
@@ -64,9 +69,9 @@ HUD.register("trackmap", {
     }
 
     function normalAt(pct) {
-      const i = Math.floor(pct * n) % n;
+      const f = pct * n, base = Math.floor(f), i = base % n, j = (i + 1) % n, t = f - base;
       const hd = track.heading[i];
-      return { x: sx[i], y: sy[i], nx: -Math.sin(hd), ny: Math.cos(hd) };
+      return { x: sx[i] + (sx[j] - sx[i]) * t, y: sy[i] + (sy[j] - sy[i]) * t, nx: -Math.sin(hd), ny: Math.cos(hd) };
     }
 
     let col = {};
@@ -120,7 +125,8 @@ HUD.register("trackmap", {
         c.stroke();
       }
       // start / finish: chequered bar
-      const sf = normalAt(0);
+      if (sec.length === 0) return;
+      const sf = normalAt(sec[0]);
       for (let k = -4; k < 4; k++) {
         c.fillStyle = k % 2 ? "#fff" : "#111";
         c.beginPath();
@@ -140,8 +146,10 @@ HUD.register("trackmap", {
       c.fillStyle = col.faint;
       c.textAlign = "center";
       c.textBaseline = "middle";
-      for (let k = 0; k < 3; k++) {
-        const mid = (sec[k] + (k < 2 ? sec[k + 1] : 1)) / 2;
+      for (let k = 0; k < sec.length; k++) {
+        let end = sec[(k + 1) % sec.length];
+        if (end <= sec[k]) end += 1;
+        const mid = ((sec[k] + end) / 2) % 1;
         const p = normalAt(mid);
         c.fillText("S" + (k + 1), p.x - p.nx * 16, p.y - p.ny * 16);
       }
@@ -163,7 +171,7 @@ HUD.register("trackmap", {
       ctx.drawImage(off, 0, 0, W, H);
 
       const ses = s.session;
-      if (ses.flag === "yellow" && ses.yellowSector) {
+      if (ses.flag === "yellow" && sectorPaths[ses.yellowSector - 1]) {
         ctx.lineJoin = ctx.lineCap = "round";
         ctx.strokeStyle = col.yellow;
         ctx.globalAlpha = 0.85;

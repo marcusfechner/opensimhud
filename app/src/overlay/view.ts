@@ -89,11 +89,11 @@ function buildTrack(t: Track): ViewTrack {
     const b = closed ? (i + 1) % n : Math.min(n - 1, i + 1);
     heading[i] = Math.atan2(y[b] - y[a], x[b] - x[a]);
   }
-  return { name: t.name, length: t.length, sectors: t.sectors, closed, geometryRevision: t.geometryRevision ?? 0, x, y, n, heading };
+  return { name: t.name, length: t.length, sectors: t.sectors, geometrySectorStarts: t.geometrySectorStarts ?? null, closed, geometryRevision: t.geometryRevision ?? 0, x, y, n, heading };
 }
 
 export function createView(): ViewState {
-  const track = buildTrack({ name: "", length: 1, sectors: [0], x: [], y: [], closed: true, geometryRevision: 0 });
+  const track = buildTrack({ name: "", length: 1, sectors: [0], geometrySectorStarts: null, x: [], y: [], closed: true, geometryRevision: 0 });
   const car = blankCar(0);
   return {
     ready: false,

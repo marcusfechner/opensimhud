@@ -181,6 +181,8 @@ pub struct HistoryFrame {
     pub cars: Vec<CarHistory>,
 }
 
+type TrackSignature = (String, usize, u64, u64, Option<u64>, bool, u32);
+
 /// Decides which frames are due. `now` is monotonic wall-clock seconds, so rates hold even
 /// while the sim is paused.
 #[derive(Default)]
@@ -189,9 +191,9 @@ pub struct Publisher {
     next_standings: f64,
     next_slow: f64,
     meta: Option<MetaFrame>,
-    track: Option<(String, usize, u64, u64, bool, u32)>,
+    track: Option<TrackSignature>,
     entries: Option<EntriesFrame>,
-    history: Option<(usize, u32, usize, usize)>,
+    history: Option<(usize, u32, usize, usize, u64)>,
 }
 
 impl Publisher {
@@ -241,6 +243,7 @@ impl Publisher {
             t.x.len(),
             t.length.to_bits(),
             sectors_signature(&t.sectors),
+            t.geometry_sector_starts.as_deref().map(sectors_signature),
             t.closed,
             t.geometry_revision,
         );
@@ -421,12 +424,20 @@ fn history(s: &State) -> HistoryFrame {
 }
 
 /// Changes whenever any car completes a lap or a pit lap is recorded.
-fn history_sig(s: &State) -> (usize, u32, usize, usize) {
+fn history_sig(s: &State) -> (usize, u32, usize, usize, u64) {
+    let mut hash = 0xcbf29ce484222325u64;
+    for entry in &s.player.log {
+        hash = (hash ^ entry.sector_source as u64).wrapping_mul(0x100000001b3);
+        for sector in &entry.sectors {
+            hash = (hash ^ sector.to_bits()).wrapping_mul(0x100000001b3);
+        }
+    }
     (
         s.player.log.len(),
         s.player.log.last().map_or(0, |e| e.lap),
         s.cars.iter().map(|c| c.lap_times.len()).sum(),
         s.cars.iter().map(|c| c.pit_laps.len()).sum(),
+        hash,
     )
 }
 
@@ -496,6 +507,28 @@ mod tests {
         assert!(frames.iter().any(
             |frame| matches!(frame, Frame::Track(track) if track.sectors == [0.0, 0.31, 0.69])
         ));
+    }
+
+    #[test]
+    fn track_frame_is_sent_when_only_geometry_markers_change() {
+        let (_, mut session) = demo::warmed_up();
+        let mut publisher = Publisher::new();
+        publisher.poll(&session.state, 0.0);
+        session.state.track.geometry_sector_starts = Some(vec![]);
+        assert!(kinds(&publisher.poll(&session.state, 0.01)).contains(&"track"));
+        session.state.track.geometry_sector_starts = Some(vec![0.19, 0.42, 0.63]);
+        assert!(kinds(&publisher.poll(&session.state, 0.02)).contains(&"track"));
+    }
+
+    #[test]
+    fn history_frame_is_sent_after_a_completed_lap_correction() {
+        let (_, mut session) = demo::warmed_up();
+        assert!(!session.state.player.log.is_empty());
+        let mut publisher = Publisher::new();
+        publisher.poll(&session.state, 0.0);
+        session.state.player.log[0].sector_source = crate::model::SectorSource::Official;
+        session.state.player.log[0].sectors[0] += 0.01;
+        assert!(kinds(&publisher.poll(&session.state, 0.01)).contains(&"history"));
     }
 
     #[test]

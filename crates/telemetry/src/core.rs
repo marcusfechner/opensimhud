@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::input::{CarInput, Input};
 use crate::model::{
-    BestLap, Capabilities, Car, Connection, Game, Lap, LapEntry, Player, SectorState, SessionInfo,
-    SessionKind, State, Weather,
+    BestLap, Capabilities, Car, Connection, Game, Lap, LapEntry, Player, SectorSource, SectorState,
+    SessionInfo, SessionKind, State, Weather,
 };
 
 /// Bins of a time-at-position trace over one lap.
@@ -61,6 +61,61 @@ struct CarMemo {
     in_pit: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct NativeTimingPoint {
+    at: f64,
+    clock: f64,
+    phase: f64,
+    sector: usize,
+    laps: u32,
+    basis: u64,
+    continuous: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ProvisionalTrace {
+    samples: Vec<(f64, f64)>,
+    pending: Option<(f64, Vec<(f64, f64)>)>,
+    origin: Option<f64>,
+    complete: bool,
+}
+
+impl ProvisionalTrace {
+    fn build(samples: &[(f64, f64)], origin: f64, lap_time: f64) -> Option<Trace> {
+        let mut points = vec![(0.0, 0.0)];
+        for &(position, clock) in samples {
+            let phase = (position - origin).rem_euclid(1.0);
+            if phase > 0.0 && phase < 1.0 && clock > 0.0 && clock < lap_time {
+                if points.last().is_some_and(|p| p.0 == phase && p.1 == clock) {
+                    continue;
+                }
+                points.push((phase, clock));
+            }
+        }
+        if points.len() < 3 {
+            return None;
+        }
+        points.push((1.0, lap_time));
+        if points
+            .windows(2)
+            .any(|p| p[1].0 <= p[0].0 || p[1].1 < p[0].1 || p[1].0 - p[0].0 > 0.05)
+        {
+            return None;
+        }
+        let mut trace = Vec::with_capacity(BINS + 1);
+        let mut next = 1;
+        for i in 0..=BINS {
+            let phase = i as f64 / BINS as f64;
+            while next < points.len() - 1 && points[next].0 < phase {
+                next += 1;
+            }
+            let (a, b) = (points[next - 1], points[next]);
+            trace.push(a.1 + (b.1 - a.1) * (phase - a.0) / (b.0 - a.0));
+        }
+        Some(Trace { t: trace })
+    }
+}
+
 /// Player bookkeeping between updates.
 #[derive(Debug, Clone)]
 struct PlayerMemo {
@@ -85,6 +140,15 @@ struct PlayerMemo {
     last_bin: usize,
     best_trace: Option<Trace>,
     last_trace: Option<Trace>,
+    trace_trusted: bool,
+    timing_basis_epoch: Option<u64>,
+    previous_native: Option<NativeTimingPoint>,
+    native_seam_crossed: bool,
+    native_pending_lap: Option<f64>,
+    native_clock_reset: Option<(f64, f64)>,
+    uncounted_outlap_reset: bool,
+    provisional_trace: ProvisionalTrace,
+    corrections: std::collections::VecDeque<u64>,
     fuel: crate::fuel::FuelTracker,
     electronics: Option<(u8, u8, u8, f32, u8)>,
 }
@@ -106,6 +170,15 @@ impl Default for PlayerMemo {
             last_bin: 0,
             best_trace: None,
             last_trace: None,
+            trace_trusted: true,
+            timing_basis_epoch: None,
+            previous_native: None,
+            native_seam_crossed: false,
+            native_pending_lap: None,
+            native_clock_reset: None,
+            uncounted_outlap_reset: false,
+            provisional_trace: ProvisionalTrace::default(),
+            corrections: std::collections::VecDeque::new(),
             fuel: crate::fuel::FuelTracker::default(),
             electronics: None,
         }
@@ -176,6 +249,10 @@ impl Session {
 
     /// Apply the adapter's latest signals.
     pub fn update(&mut self, input: &Input) {
+        if input.player.correction_only {
+            self.apply_official_lap(input);
+            return;
+        }
         // a new session (practice → race, restart): start the bookkeeping over
         let s = &self.state.session;
         let track_changed = self.state.track.name != input.track.name;
@@ -225,6 +302,105 @@ impl Session {
         self.lap_remaining(input);
     }
 
+    fn apply_official_lap(&mut self, input: &Input) {
+        let Some(result) = input.player.official_lap.as_ref() else {
+            return;
+        };
+        if self.state.game != Game::Evo
+            || self.session_generation != Some(result.epoch)
+            || self.player.corrections.contains(&result.fingerprint)
+            || result.sector_ms.is_empty()
+            || result.sector_ms.len() > 10
+            || result.sector_ms.contains(&0)
+            || result.sector_ms.iter().map(|&v| u64::from(v)).sum::<u64>()
+                != u64::from(result.lap_ms)
+        {
+            return;
+        }
+        let matches: Vec<_> = self
+            .state
+            .player
+            .log
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.lap == result.completed_laps
+                    && (entry.time * 1000.0 - f64::from(result.lap_ms)).abs() <= 0.5
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if matches.len() != 1 {
+            return;
+        }
+        let index = matches[0];
+        if self.state.player.log[index].sectors.len() != result.sector_ms.len() {
+            return;
+        }
+        let old = self.state.player.log[index].sectors.clone();
+        let corrected: Vec<_> = result
+            .sector_ms
+            .iter()
+            .map(|&ms| f64::from(ms) / 1000.0)
+            .collect();
+        let entry = &mut self.state.player.log[index];
+        entry.sectors.clone_from(&corrected);
+        entry.sector_source = SectorSource::Official;
+        if index + 1 == self.state.player.log.len() {
+            self.state.player.lap.last_sectors.clone_from(&corrected);
+        }
+        for (sector, &old_time) in old.iter().enumerate() {
+            if self
+                .state
+                .player
+                .lap
+                .best_sectors
+                .get(sector)
+                .is_some_and(|best| (*best - old_time).abs() <= 1e-9)
+            {
+                let best = self
+                    .state
+                    .player
+                    .log
+                    .iter()
+                    .filter(|entry| {
+                        entry.valid
+                            && !entry.pit
+                            && entry.sector_source != SectorSource::Estimated
+                            && entry.clean.get(sector) == Some(&true)
+                    })
+                    .filter_map(|entry| entry.sectors.get(sector).copied())
+                    .filter(|time| *time > 0.0)
+                    .min_by(f64::total_cmp)
+                    .unwrap_or(0.0);
+                self.state.player.lap.best_sectors[sector] = best;
+            } else if self.state.player.log[index].valid
+                && !self.state.player.log[index].pit
+                && self.state.player.log[index].clean.get(sector) == Some(&true)
+                && self
+                    .state
+                    .player
+                    .lap
+                    .best_sectors
+                    .get(sector)
+                    .is_some_and(|best| *best == 0.0 || corrected[sector] < *best)
+            {
+                self.state.player.lap.best_sectors[sector] = corrected[sector];
+            }
+        }
+        let best = &self.state.player.lap.best_sectors;
+        self.state.player.lap.theoretical =
+            if !best.is_empty() && best.iter().all(|&time| time > 0.0) {
+                best.iter().sum()
+            } else {
+                0.0
+            };
+        self.player.corrections.push_back(result.fingerprint);
+        if self.player.corrections.len() > HISTORY {
+            self.player.corrections.pop_front();
+        }
+        self.state.t = input.t;
+    }
+
     fn copy_session(&mut self, input: &Input) {
         let s = &mut self.state;
         s.t = input.t;
@@ -232,6 +408,7 @@ impl Session {
             || s.track.length.to_bits() != input.track.length.to_bits()
             || s.track.x.len() != input.track.x.len()
             || s.track.sectors != input.track.sectors
+            || s.track.geometry_sector_starts != input.track.geometry_sector_starts
             || s.track.closed != input.track.closed
             || s.track.geometry_revision != input.track.geometry_revision
         {
@@ -324,6 +501,12 @@ impl Session {
                     if car.out_lap {
                         car.pit_laps.push(ci.laps);
                         car.out_lap = false;
+                    }
+                    if self.state.game == Game::Evo && ci.is_player && timing_pit {
+                        car.out_lap = true;
+                        if !car.pit_laps.contains(&(ci.laps + 1)) {
+                            car.pit_laps.push(ci.laps + 1);
+                        }
                     }
                     if ci.is_player && ci.last_lap > 0.0 {
                         self.player.lap_done = true;
@@ -424,6 +607,36 @@ impl Session {
         };
         let car = &mut self.state.cars[idx];
         let lap = &mut p.lap;
+        let timing_trusted = pi.evo_timing.as_ref().is_none_or(|timing| {
+            timing.origin_confirmed && timing.sectors_confirmed && timing.continuous
+        });
+        if let Some(timing) = pi.evo_timing.as_ref() {
+            if m.timing_basis_epoch
+                .is_some_and(|epoch| epoch != timing.basis_epoch)
+            {
+                if !m.lap_done && m.native_pending_lap.is_none() {
+                    m.trace.fill(0.0);
+                    m.last_bin = 0;
+                    m.sectors.fill(0.0);
+                    m.clean.fill(false);
+                    m.sector = pi.sector.min(sectors - 1);
+                }
+                m.previous_native = None;
+                m.native_seam_crossed = false;
+            }
+            m.timing_basis_epoch = Some(timing.basis_epoch);
+            m.trace_trusted &= timing_trusted;
+        }
+        if pi
+            .evo_timing
+            .as_ref()
+            .is_some_and(|timing| !timing.origin_confirmed)
+            && m.previous_native.is_some_and(|previous| {
+                previous.phase > 0.8 && car_in.pct < 0.2 && pi.lap_time > previous.clock
+            })
+        {
+            m.native_seam_crossed = true;
+        }
         // something to measure the delta against: the game's own delta or a best lap trace
         let reference = pi.delta.is_some() || m.best_trace.is_some();
         m.sector_pit |= car_in.in_pit && input.track.closed;
@@ -431,8 +644,46 @@ impl Session {
         // lap completed: log it, then reset the per-lap bookkeeping
         // the lap clock restarting means the line too: what the game says about validity from
         // here belongs to the new lap, even before the lap count goes up
-        if pi.lap_time + 1.0 < m.lap_time {
+        let clock_reset = pi.lap_time + 1.0 < m.lap_time;
+        if let Some(timing) = &pi.evo_timing {
+            let provisional = &mut m.provisional_trace;
+            if clock_reset {
+                let origin = m.previous_native.and_then(|previous| {
+                    let dt = input.t - previous.at;
+                    let movement = (car_in.pct - previous.phase + 0.5).rem_euclid(1.0) - 0.5;
+                    (timing.continuous
+                        && dt > 0.0
+                        && dt <= 0.25
+                        && movement >= 0.0
+                        && pi.lap_time <= dt + 0.05)
+                        .then(|| (car_in.pct - movement * pi.lap_time / dt).rem_euclid(1.0))
+                });
+                provisional.pending = origin
+                    .filter(|_| provisional.complete)
+                    .map(|origin| (origin, std::mem::take(&mut provisional.samples)));
+                provisional.samples.clear();
+                provisional.complete = !car_in.in_pit && pi.lap_time <= 0.25;
+            } else if car_in.in_pit || (!timing.continuous && !provisional.samples.is_empty()) {
+                provisional.complete = false;
+            }
+            if provisional.samples.is_empty() && pi.lap_time <= 0.25 && !car_in.in_pit {
+                provisional.complete = true;
+            }
+            if provisional.complete && provisional.samples.len() < 100_000 {
+                provisional.samples.push((car_in.pct, pi.lap_time));
+            }
+        }
+        if pi.evo_timing.is_some() {
+            if car_in.in_pit {
+                m.native_pending_lap = None;
+                m.native_clock_reset = None;
+            } else if clock_reset {
+                m.native_clock_reset = Some((input.t, m.lap_time));
+            }
+        }
+        if clock_reset {
             m.next_valid = Some(true);
+            m.uncounted_outlap_reset = pi.evo_timing.is_some() && car.out_lap && !car_in.in_pit;
             // ACC does not count the initial outlap. Its first line crossing starts lap 1
             // without advancing completed laps, so do not mark that flying lap as a pit lap.
             if self.state.game == Game::Acc
@@ -447,16 +698,57 @@ impl Session {
         }
         m.lap_time = pi.lap_time;
 
-        let lap_completed = std::mem::take(&mut m.lap_done);
+        let counted = std::mem::take(&mut m.lap_done);
+        let lap_completed = if pi.evo_timing.is_some() {
+            if counted && !car_in.in_pit {
+                m.native_pending_lap = Some(input.t);
+            }
+            if m.native_pending_lap.is_some_and(|at| input.t - at > 3.0) {
+                m.native_pending_lap = None;
+            }
+            if m.native_clock_reset
+                .is_some_and(|(at, _)| input.t - at > 3.0)
+            {
+                m.native_clock_reset = None;
+            }
+            let paired = !car_in.in_pit
+                && m.native_pending_lap.zip(m.native_clock_reset).is_some_and(
+                    |(counter_at, (clock_at, prior_clock))| {
+                        (counter_at - clock_at).abs() <= 3.0
+                            && (car.last_lap - prior_clock).abs() <= 1.0
+                    },
+                );
+            if paired {
+                m.native_pending_lap = None;
+                m.native_clock_reset = None;
+                m.uncounted_outlap_reset = false;
+            }
+            paired
+        } else {
+            counted
+        };
         if lap_completed {
-            m.awaiting_position_wrap = input.track.closed && car_in.pct > 0.5;
+            m.native_seam_crossed = false;
+            m.awaiting_position_wrap =
+                pi.evo_timing.is_none() && input.track.closed && car_in.pct > 0.5;
             let lt = car.last_lap;
             let pit = car.pit_laps.contains(&car.laps);
             let done: f64 = m.sectors[..sectors - 1].iter().sum();
             m.sectors[sectors - 1] = lt - done;
+            if pi.evo_timing.is_some()
+                && (!m.sectors[sectors - 1].is_finite() || m.sectors[sectors - 1] <= 0.0)
+            {
+                m.sectors[sectors - 1] = 0.0;
+                m.trace_trusted = false;
+            }
             let clean = m.valid && !m.sector_pit && !car.out_lap && !pit;
             m.clean[sectors - 1] = clean;
-            close_sector(lap, sectors - 1, m.sectors[sectors - 1], clean);
+            close_sector(
+                lap,
+                sectors - 1,
+                m.sectors[sectors - 1],
+                clean && timing_trusted && m.trace_trusted,
+            );
             m.trace[BINS] = lt;
             // The last sampled position can be a little short of the line because the game
             // resets lap time and increments its lap counter before the adapter's position
@@ -471,16 +763,40 @@ impl Session {
             let trace = Trace {
                 t: std::mem::replace(&mut m.trace, vec![0.0; BINS + 1]),
             };
+            let provisional_trace =
+                m.provisional_trace
+                    .pending
+                    .take()
+                    .and_then(|(origin, samples)| {
+                        let origin = m.provisional_trace.origin.unwrap_or(origin);
+                        ProvisionalTrace::build(&samples, origin, lt).map(|trace| (origin, trace))
+                    });
             if m.valid {
                 // laps into or out of the pits don't set a best lap (as in ACC)
                 let is_best = lap.best == 0.0 || lt < lap.best;
                 let reported_best_matches = pi.best_lap > 0.0 && (pi.best_lap - lt).abs() <= 0.005;
-                if !pit && (is_best || (m.best_trace.is_none() && reported_best_matches)) {
+                if !pit && is_best {
+                    lap.best = lt;
+                }
+                if !pit
+                    && m.trace_trusted
+                    && (is_best || (m.best_trace.is_none() && reported_best_matches))
+                {
                     lap.best = lt;
                     m.best_trace = Some(trace.clone());
+                    m.provisional_trace.origin = None;
+                } else if !pit
+                    && (is_best || (m.best_trace.is_none() && reported_best_matches))
+                    && let Some((origin, provisional)) = provisional_trace
+                {
+                    lap.best = lt;
+                    m.provisional_trace.origin = Some(origin);
+                    m.best_trace = Some(provisional);
                 }
             }
-            m.last_trace = Some(trace);
+            if m.trace_trusted {
+                m.last_trace = Some(trace);
+            }
             lap.last = lt;
             lap.last_sectors.clone_from(&m.sectors);
             car.best_lap = lap.best;
@@ -488,6 +804,11 @@ impl Session {
                 lap: car.laps,
                 time: lt,
                 sectors: m.sectors.clone(),
+                sector_source: if pi.evo_timing.is_some() && m.trace_trusted {
+                    SectorSource::Native
+                } else {
+                    SectorSource::Estimated
+                },
                 clean: m.clean.clone(),
                 valid: m.valid,
                 fuel: lap_fuel,
@@ -507,6 +828,10 @@ impl Session {
             lap.last_sector_state.clone_from(&lap.sector_state);
             lap.last_sector_deltas.clone_from(&lap.sector_deltas);
             m.sector_start = 0.0;
+            m.trace_trusted = pi
+                .evo_timing
+                .as_ref()
+                .is_none_or(|timing| timing.origin_confirmed && timing.sectors_confirmed);
             lap.sector_deltas.iter_mut().for_each(|d| *d = None);
             lap.sector_state
                 .iter_mut()
@@ -525,7 +850,17 @@ impl Session {
         match &mut m.next_valid {
             // no lap counted for a while: the clock restarted without crossing the line
             // (back to the pits, session reset), so the new lap is the one running
-            Some(v) if pi.lap_time > NEXT_LAP_WAIT => {
+            Some(v)
+                if pi.lap_time > NEXT_LAP_WAIT
+                    && !m
+                        .native_clock_reset
+                        .is_some_and(|(at, _)| input.t - at <= 3.0) =>
+            {
+                if m.uncounted_outlap_reset && car.out_lap {
+                    car.out_lap = false;
+                    car.pit_laps.retain(|&lap| lap != car_in.laps + 1);
+                }
+                m.uncounted_outlap_reset = false;
                 m.valid = *v && pi.lap_valid;
                 m.next_valid = None;
                 restarted_without_line = true;
@@ -549,7 +884,11 @@ impl Session {
         // the line (grid, standing start) and has now crossed it, so the lap starts here.
         // At a normal line crossing the sector index can drop a frame before the lap counts;
         // those splits hold real times and are logged with the lap.
-        if pi.sector < m.sector && m.sectors[..m.sector].iter().sum::<f64>() < 1.0 {
+        if !m.native_seam_crossed
+            && (pi.evo_timing.is_none() || clock_reset)
+            && pi.sector < m.sector
+            && m.sectors[..m.sector].iter().sum::<f64>() < 1.0
+        {
             m.sector = pi.sector;
             m.sectors.iter_mut().for_each(|s| *s = 0.0);
             m.clean.iter_mut().for_each(|c| *c = false);
@@ -571,7 +910,11 @@ impl Session {
             m.awaiting_position_wrap = false;
         }
         let stale_position = m.awaiting_position_wrap;
-        let sector = if stale_position || m.next_valid.is_some() {
+        let sector = if stale_position
+            || m.next_valid.is_some()
+            || m.native_seam_crossed
+            || (pi.evo_timing.is_some() && !lap_completed && !clock_reset && pi.sector < m.sector)
+        {
             m.sector
         } else {
             pi.sector
@@ -585,9 +928,20 @@ impl Session {
             m.last_bin = bin;
         }
         lap.current = pi.lap_time;
+        let mut delta_pct = m
+            .provisional_trace
+            .origin
+            .map_or(pct, |origin| (pct - origin).rem_euclid(1.0));
+        if m.provisional_trace.origin.is_some() {
+            if pi.lap_time < 2.0 && delta_pct > 0.9 {
+                delta_pct = 0.0;
+            } else if lap.best > 0.0 && pi.lap_time > lap.best * 0.8 && delta_pct < 0.1 {
+                delta_pct = 1.0;
+            }
+        }
         lap.delta = match (pi.delta, &m.best_trace) {
             (Some(d), _) => d,
-            (None, Some(best)) => pi.lap_time - best.at(pct),
+            (None, Some(best)) => pi.lap_time - best.at(delta_pct),
             (None, None) => 0.0,
         };
         lap.predicted = if reference && lap.best > 0.0 {
@@ -606,11 +960,44 @@ impl Session {
         if !lap_completed && sector > m.sector && sector < sectors {
             for k in m.sector..sector {
                 let before: f64 = m.sectors[..k].iter().sum();
-                m.sectors[k] = pi.lap_time - before;
+                let native_crossing = pi.evo_timing.as_ref().and_then(|timing| {
+                    let previous = m.previous_native?;
+                    let boundary = *input.track.sectors.get(k + 1)?;
+                    let dt = input.t - previous.at;
+                    if !timing_trusted
+                        || !previous.continuous
+                        || previous.basis != timing.basis_epoch
+                        || previous.laps != car_in.laps
+                        || previous.sector != k
+                        || sector != k + 1
+                        || dt <= 0.0
+                        || dt > 0.25
+                        || pi.lap_time <= previous.clock
+                        || previous.phase >= boundary
+                        || car_in.pct < boundary
+                        || car_in.pct <= previous.phase
+                    {
+                        return None;
+                    }
+                    let fraction = (boundary - previous.phase) / (car_in.pct - previous.phase);
+                    Some(previous.clock + fraction * (pi.lap_time - previous.clock))
+                });
+                if pi.evo_timing.is_some() && native_crossing.is_none() {
+                    m.trace_trusted = false;
+                }
+                m.sectors[k] = native_crossing.unwrap_or(pi.lap_time) - before;
                 // a skipped split (a sector index jump) has no real time of its own
                 let clean = m.valid && !m.sector_pit && !car.out_lap && k == m.sector;
                 m.clean[k] = clean;
-                close_sector(lap, k, m.sectors[k], clean);
+                close_sector(
+                    lap,
+                    k,
+                    m.sectors[k],
+                    clean
+                        && timing_trusted
+                        && m.trace_trusted
+                        && (pi.evo_timing.is_none() || native_crossing.is_some()),
+                );
                 // time gained since the last split goes to the sector just left
                 lap.sector_deltas[k] =
                     (reference && k == m.sector).then_some(lap.delta - m.sector_start);
@@ -629,6 +1016,15 @@ impl Session {
         }
         lap.sector = if lap_completed { m.sector } else { sector };
         lap.sectors.clone_from(&m.sectors);
+        m.previous_native = pi.evo_timing.as_ref().map(|timing| NativeTimingPoint {
+            at: input.t,
+            clock: pi.lap_time,
+            phase: car_in.pct,
+            sector: pi.sector,
+            laps: car_in.laps,
+            basis: timing.basis_epoch,
+            continuous: timing.continuous,
+        });
 
         // pit stops: a completed stop starts a new stint
         if car.pit_stops > p.pit_stops {
@@ -894,6 +1290,267 @@ mod tests {
     }
 
     #[test]
+    fn provisional_evo_sectors_do_not_become_personal_bests() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.0)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        session.update(&inp);
+        drive(&mut session, &mut inp, 1, 100.0, 1000, 0.0);
+        assert!(
+            session
+                .state
+                .player
+                .lap
+                .best_sectors
+                .iter()
+                .all(|&time| time == 0.0)
+        );
+    }
+
+    #[test]
+    fn provisional_native_seam_does_not_restart_the_timed_lap() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.65)]);
+        inp.track.sectors = vec![0.0, 1.0 / 3.0, 2.0 / 3.0];
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            continuous: true,
+            ..Default::default()
+        });
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 65.0;
+        inp.player.sector = 1;
+        session.update(&inp);
+        inp.t += 0.1;
+        inp.cars[0].pct = 0.9;
+        inp.player.lap_time = 90.0;
+        inp.player.sector = 2;
+        session.update(&inp);
+        inp.t += 0.1;
+        inp.cars[0].pct = 0.01;
+        inp.player.lap_time = 90.1;
+        inp.player.sector = 0;
+        session.update(&inp);
+        assert_eq!(session.state.player.lap.sector, 2);
+        assert!(session.state.player.log.is_empty());
+        assert!(
+            session
+                .state
+                .player
+                .lap
+                .best_sectors
+                .iter()
+                .all(|&time| time == 0.0)
+        );
+    }
+
+    #[test]
+    fn evo_lap_counter_waits_for_the_player_clock_reset() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.9)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 99.8;
+        session.update(&inp);
+        inp.t += 0.1;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 100.0;
+        inp.player.lap_time = 99.9;
+        session.update(&inp);
+        assert!(session.state.player.log.is_empty());
+        inp.t += 0.1;
+        inp.player.lap_time = 0.05;
+        inp.cars[0].pct = 0.02;
+        session.update(&inp);
+        assert_eq!(session.state.player.log.len(), 1);
+        assert_eq!(session.state.player.log[0].time, 100.0);
+    }
+
+    #[test]
+    fn evo_clock_reset_waits_for_the_player_lap_counter() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.9)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 99.9;
+        session.update(&inp);
+        inp.t += 0.1;
+        inp.player.lap_time = 0.05;
+        inp.cars[0].pct = 0.02;
+        session.update(&inp);
+        assert!(session.state.player.log.is_empty());
+        inp.t += 0.1;
+        inp.player.lap_time = 0.15;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 100.0;
+        session.update(&inp);
+        assert_eq!(session.state.player.log.len(), 1);
+        assert_eq!(session.state.player.log[0].time, 100.0);
+    }
+
+    #[test]
+    fn official_result_corrects_only_the_identified_completed_lap_once() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.0)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        session.update(&inp);
+        drive(&mut session, &mut inp, 1, 100.0, 1000, 0.0);
+        let current = session.state.player.lap.current;
+        let position = session.state.cars[0].pct;
+        inp.player.correction_only = true;
+        inp.player.official_lap = Some(crate::input::OfficialLapResult {
+            epoch: 7,
+            completed_laps: 1,
+            lap_ms: 100_000,
+            sector_ms: vec![40_000, 60_000],
+            fingerprint: 17,
+        });
+        inp.t += 1.0;
+        session.update(&inp);
+        assert_eq!(
+            session.state.player.log[0].sector_source,
+            SectorSource::Estimated
+        );
+        let result = inp.player.official_lap.as_mut().unwrap();
+        result.epoch = 0;
+        result.completed_laps = 2;
+        session.update(&inp);
+        assert_eq!(
+            session.state.player.log[0].sector_source,
+            SectorSource::Estimated
+        );
+        inp.player.official_lap.as_mut().unwrap().completed_laps = 1;
+        session.update(&inp);
+        assert_eq!(session.state.player.log.len(), 1);
+        assert_eq!(session.state.player.log[0].sectors, [40.0, 60.0]);
+        assert_eq!(
+            session.state.player.log[0].sector_source,
+            SectorSource::Official
+        );
+        assert_eq!(session.state.player.lap.current, current);
+        assert_eq!(session.state.cars[0].pct, position);
+        inp.player.official_lap.as_mut().unwrap().sector_ms = vec![41_000, 59_000];
+        session.update(&inp);
+        assert_eq!(session.state.player.log.len(), 1);
+        assert_eq!(session.state.player.log[0].sectors, [40.0, 60.0]);
+    }
+
+    #[test]
+    fn official_correction_can_improve_a_retained_sector_best() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        session.session_generation = Some(1);
+        session.state.player.lap.best_sectors = vec![20.0, 80.0];
+        session.state.player.log.push(LapEntry {
+            lap: 1,
+            time: 100.0,
+            sectors: vec![21.0, 79.0],
+            sector_source: SectorSource::Estimated,
+            clean: vec![true, true],
+            valid: true,
+            fuel: None,
+            pit: false,
+        });
+        let mut inp = input(vec![car(0, 1, 0.2)]);
+        inp.player.correction_only = true;
+        inp.player.official_lap = Some(crate::input::OfficialLapResult {
+            epoch: 1,
+            completed_laps: 1,
+            lap_ms: 100_000,
+            sector_ms: vec![19_000, 81_000],
+            fingerprint: 1,
+        });
+        session.update(&inp);
+        assert_eq!(session.state.player.lap.best_sectors[0], 19.0);
+    }
+
+    #[test]
+    fn confirmed_evo_sector_crossing_uses_interpolated_game_clock() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.29)]);
+        inp.track.sectors = vec![0.0, 0.30, 0.70];
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            origin_confirmed: true,
+            sectors_confirmed: true,
+            continuous: true,
+            basis_epoch: 1,
+        });
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 29.0;
+        inp.player.sector = 0;
+        session.update(&inp);
+        session.state.cars[0].out_lap = false;
+        inp.t += 0.2;
+        inp.cars[0].pct = 0.31;
+        inp.player.lap_time = 31.0;
+        inp.player.sector = 1;
+        session.update(&inp);
+        assert!((session.state.player.lap.sectors[0] - 30.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn basis_activation_at_finish_preserves_completed_sector_values() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.99)]);
+        inp.track.sectors = vec![0.0, 0.3, 0.6];
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            origin_confirmed: true,
+            sectors_confirmed: true,
+            continuous: true,
+            basis_epoch: 1,
+        });
+        inp.player.lap_time = 99.9;
+        inp.player.lap_valid = true;
+        inp.player.sector = 2;
+        session.update(&inp);
+        session.player.sectors = vec![30.0, 30.0, 0.0];
+        session.player.sector = 2;
+        inp.t += 0.1;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 100.0;
+        inp.cars[0].pct = 0.001;
+        inp.player.lap_time = 0.05;
+        inp.player.sector = 0;
+        inp.player.evo_timing.as_mut().unwrap().basis_epoch = 2;
+        session.update(&inp);
+        assert_eq!(session.state.player.log[0].sectors[..2], [30.0, 30.0]);
+    }
+
+    #[test]
+    fn confirmed_sector_crossing_after_a_gap_does_not_set_a_best() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.29)]);
+        inp.track.sectors = vec![0.0, 0.30, 0.70];
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            origin_confirmed: true,
+            sectors_confirmed: true,
+            continuous: true,
+            basis_epoch: 1,
+        });
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 29.0;
+        session.update(&inp);
+        session.state.cars[0].out_lap = false;
+        inp.t += 0.5;
+        inp.cars[0].pct = 0.31;
+        inp.player.lap_time = 31.0;
+        inp.player.sector = 1;
+        session.update(&inp);
+        assert_eq!(session.state.player.lap.best_sectors[0], 0.0);
+    }
+
+    #[test]
+    fn geometry_marker_changes_reach_state_without_resetting_session() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        session.update(&inp);
+        session.state.player.lap.best = 91.0;
+        inp.t = 0.1;
+        inp.track.geometry_sector_starts = Some(vec![]);
+        session.update(&inp);
+        assert_eq!(session.state.track.geometry_sector_starts, Some(vec![]));
+        assert_eq!(session.state.player.lap.best, 91.0);
+    }
+
+    #[test]
     fn same_length_geometry_revision_replaces_track() {
         let mut session = Session::new(Game::Acc, Capabilities::default());
         let mut inp = input(vec![car(0, 0, 0.1)]);
@@ -1093,6 +1750,22 @@ mod tests {
             s.state.player.lap.delta
         );
         assert!((s.state.player.lap.predicted - 101.0).abs() < 0.3);
+    }
+
+    #[test]
+    fn provisional_trace_handles_offset_across_native_wrap() {
+        let origin = 0.97;
+        let samples: Vec<_> = (1..1000)
+            .map(|i| {
+                let phase = i as f64 / 1000.0;
+                ((origin + phase).rem_euclid(1.0), 100.0 * phase)
+            })
+            .collect();
+        let trace = ProvisionalTrace::build(&samples, origin, 100.0).unwrap();
+        assert!((trace.at(0.5) - 50.0).abs() < 0.001);
+        assert!((trace.at(0.99) - 99.0).abs() < 0.001);
+        let incomplete = &samples[100..];
+        assert!(ProvisionalTrace::build(incomplete, origin, 100.0).is_none());
     }
 
     #[test]
@@ -1481,6 +2154,73 @@ mod tests {
         inp.player.lap_time = 0.1;
         s.update(&inp);
         assert!(!s.state.player.log[0].pit);
+    }
+
+    #[test]
+    fn evo_uncounted_outlap_reset_clears_only_the_new_lap() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.cars[0].in_pit = true;
+        s.update(&inp);
+        inp.t = 1.0;
+        inp.cars[0].in_pit = false;
+        inp.player.lap_time = 80.0;
+        s.update(&inp);
+        inp.t = 2.0;
+        inp.player.lap_time = 0.1;
+        s.update(&inp);
+        inp.t = 5.2;
+        inp.player.lap_time = 3.3;
+        s.update(&inp);
+        assert!(!s.state.cars[0].out_lap);
+        assert!(!s.state.cars[0].pit_laps.contains(&1));
+        assert!(s.state.player.log.is_empty());
+    }
+
+    #[test]
+    fn evo_clock_reset_in_pits_keeps_new_lap_marked() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.cars[0].in_pit = true;
+        s.update(&inp);
+        inp.t = 1.0;
+        inp.cars[0].in_pit = false;
+        inp.player.lap_time = 80.0;
+        s.update(&inp);
+        inp.t = 2.0;
+        inp.cars[0].in_pit = true;
+        inp.player.lap_time = 0.1;
+        s.update(&inp);
+        inp.t = 5.2;
+        inp.cars[0].in_pit = false;
+        inp.player.lap_time = 3.3;
+        s.update(&inp);
+        assert!(s.state.cars[0].out_lap);
+        assert!(s.state.cars[0].pit_laps.contains(&1));
+    }
+
+    #[test]
+    fn evo_counter_advance_in_pits_marks_both_laps() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        s.update(&inp);
+        inp.t = 1.0;
+        inp.cars[0].in_pit = true;
+        inp.player.lap_time = 80.0;
+        s.update(&inp);
+        inp.t = 2.0;
+        inp.player.lap_time = 0.1;
+        s.update(&inp);
+        inp.t = 2.1;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 80.0;
+        s.update(&inp);
+        assert!(s.state.cars[0].out_lap);
+        assert!(s.state.cars[0].pit_laps.contains(&1));
+        assert!(s.state.cars[0].pit_laps.contains(&2));
     }
 
     #[test]
