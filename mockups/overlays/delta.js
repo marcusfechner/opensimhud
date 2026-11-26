@@ -40,9 +40,16 @@ HUD.register("delta", {
 
     root.append(h("div.hud-panel", null, h("div.hud-body", null, top, bar, secRow)));
 
+    let sectorCount = 3;
     return {
       update(s) {
         const lap = s.player.lap;
+        const count = Math.max(1, Math.min(3, s.track.sectors.length));
+        if (count !== sectorCount) {
+          sectorCount = count;
+          secRow.style.gridTemplateColumns = `repeat(${count}, 1fr)`;
+          for (let i = 0; i < sectors.length; i++) sectors[i].chip.hidden = i >= count;
+        }
         const d = Math.abs(lap.delta) < 0.005 ? 0 : lap.delta; // avoid "-0.00"
         const k = Math.min(1, Math.abs(d) / RANGE);
         fillL.style.transform = "scaleX(" + (d < 0 ? k : 0) + ")";
@@ -55,7 +62,7 @@ HUD.register("delta", {
         HUD.text(lastEl, F.lap(lap.last));
         HUD.text(bestEl, F.lap(lap.best));
 
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < sectorCount; i++) {
           const sc = sectors[i];
           const st = lap.sectorState[i];
           HUD.data(sc.chip, "state", st || (i === lap.sector ? "live" : "next"));
