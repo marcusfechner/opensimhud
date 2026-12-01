@@ -235,6 +235,45 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a locally supplied Fuji recording"]
+    fn fuji_recording_logs_inlap_and_builds_first_reference() {
+        let path = std::env::var_os("OPENSIMHUD_FUJI_RECORDING").expect("set recording path");
+        let pit_lap: u32 = std::env::var("OPENSIMHUD_FUJI_PIT_LAP")
+            .expect("set inlap number")
+            .parse()
+            .unwrap();
+        let mut replay = Replay::stepped(std::fs::File::open(path).unwrap(), 0.1).unwrap();
+        if let Some(cache) = std::env::var_os("OPENSIMHUD_FUJI_CACHE") {
+            replay.evo = Evo::new(Some(cache.into()));
+        }
+        let mut session = crate::core::Session::new(Game::Evo, replay.capabilities());
+        let mut first_reference = false;
+        while !replay.finished() {
+            replay.poll();
+            session.update(replay.input());
+            if replay.input().cars.first().is_some_and(|car| car.laps == 1)
+                && session.state.player.lap.current > 5.0
+            {
+                first_reference |= session.state.player.lap.predicted > 0.0;
+            }
+        }
+        assert!(replay.error.is_none(), "{:?}", replay.error);
+        assert!(
+            first_reference,
+            "first clean lap must provide a delta reference"
+        );
+        let inlaps: Vec<_> = session
+            .state
+            .player
+            .log
+            .iter()
+            .filter(|lap| lap.lap == pit_lap)
+            .collect();
+        assert_eq!(inlaps.len(), 1, "inlap must occur exactly once");
+        assert!(inlaps[0].pit);
+    }
+
+    #[test]
     #[ignore = "requires a locally supplied EVO recording"]
     fn recording_provisional_delta_diagnostic() {
         let path = std::env::var_os("OPENSIMHUD_EVO_RECORDING").expect("set recording path");
@@ -256,6 +295,47 @@ mod tests {
             previous = laps;
         }
         assert!(replay.error.is_none());
+    }
+
+    #[test]
+    #[ignore = "requires a locally supplied EVO closed-circuit recording"]
+    fn recording_estimated_sectors_start_at_the_timing_line() {
+        let path = std::env::var_os("OPENSIMHUD_EVO_RECORDING").expect("set recording path");
+        let mut replay = Replay::stepped(std::fs::File::open(path).unwrap(), 0.1).unwrap();
+        let mut session = crate::core::Session::new(Game::Evo, replay.capabilities());
+        let mut previous_clock = 0.0;
+        let mut witnessed_start = false;
+        let mut checked = 0;
+        while !replay.finished() {
+            if !matches!(replay.poll(), AdapterEvent::Updated) {
+                continue;
+            }
+            let input = replay.input();
+            let Some(car) = input.cars.first() else {
+                continue;
+            };
+            let clock = input.player.lap_time;
+            if clock + 1.0 < previous_clock {
+                witnessed_start = !car.in_pit && clock < 0.25;
+            }
+            previous_clock = clock;
+            session.update(input);
+            if witnessed_start && !car.in_pit && (1.0..8.0).contains(&clock) {
+                let lap = &session.state.player.lap;
+                assert_eq!(
+                    lap.sector,
+                    0,
+                    "t={:.2} lap={} clock={clock:.2} pct={:.5}",
+                    replay.clock(),
+                    car.laps,
+                    car.pct
+                );
+                assert_eq!(lap.sectors[0], 0.0);
+                checked += 1;
+            }
+        }
+        assert!(replay.error.is_none(), "{:?}", replay.error);
+        assert!(checked > 10, "no complete start sampled");
     }
 
     #[test]
