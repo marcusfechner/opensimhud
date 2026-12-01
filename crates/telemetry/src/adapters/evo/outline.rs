@@ -293,4 +293,34 @@ mod tests {
         assert_eq!(learner.outline, selected);
         assert!(learner.take_candidate().is_some());
     }
+
+    #[test]
+    fn rejected_run_cannot_replace_outline_or_supply_candidate() {
+        let mut learner = ObservedLearner::new();
+        let feed = |learner: &mut ObservedLearner, radius: f32| {
+            for index in 0..1000 {
+                let angle = index as f32 * std::f32::consts::TAU / 1000.0;
+                learner.sample_observed_path(
+                    Some((radius * angle.cos(), radius * angle.sin())),
+                    true,
+                    true,
+                );
+            }
+        };
+        feed(&mut learner, 500.0);
+        assert!(learner.lap_done_normalized(3141.6));
+        assert!(learner.take_candidate().is_some());
+        let original = learner.outline.clone();
+
+        feed(&mut learner, 520.0);
+        learner.reject_current_lap();
+        assert!(!learner.lap_done_normalized(3141.6));
+        assert!(learner.take_candidate().is_none());
+        assert_eq!(learner.outline, original);
+
+        feed(&mut learner, 520.0);
+        assert!(!learner.lap_done_normalized(3141.6));
+        assert!(learner.take_candidate().is_some());
+        assert_eq!(learner.outline, original);
+    }
 }

@@ -1828,6 +1828,279 @@ mod tests {
     }
 
     #[test]
+    fn open_route_publishes_outline_after_pit_exit_and_completed_run() {
+        let mut evo = Evo::new(None);
+        let mut physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "Touristenfahrten".into(),
+            track_length: 1500.0,
+        };
+        graphics.status = 2;
+        graphics.active_cars = 1;
+        graphics.is_valid_lap = true;
+        graphics.is_in_pit_lane = true;
+        graphics.normalized_lap_position = Some(0.0);
+        physics.speed_kmh = 180.0;
+        evo.apply(0.0, physics, graphics.clone(), metadata.clone());
+        graphics.is_in_pit_lane = false;
+        for i in 1..=300 {
+            physics.packet += 1;
+            graphics.lap_time_ms = i * 100;
+            graphics.normalized_lap_position = Some(i as f32 / 301.0);
+            graphics.car_coordinates[0] = [i as f32 * 5.0, 0.0, 0.0];
+            evo.apply(i as f64 * 0.1, physics, graphics.clone(), metadata.clone());
+        }
+        assert!(evo.input.track.x.is_empty());
+        physics.packet += 1;
+        graphics.total_lap_count = 1;
+        graphics.last_lap_time_ms = 30_000;
+        graphics.lap_time_ms = 100;
+        graphics.normalized_lap_position = Some(1.0);
+        graphics.car_coordinates[0] = [1505.0, 0.0, 0.0];
+        evo.apply(30.1, physics, graphics, metadata);
+        let track = &evo.input.track;
+        assert!(!track.closed);
+        assert_eq!(track.x.len(), 1000);
+        assert_eq!(track.y.len(), 1000);
+        assert_eq!(track.geometry_revision, 1);
+        assert_eq!(track.length, 1500.0);
+        assert_eq!(track.sectors, [0.0]);
+        assert!(track.x[999] > track.x[0] + 1400.0);
+    }
+
+    #[test]
+    fn uncounted_outlap_followed_by_clean_lap_publishes_outline_and_log() {
+        let mut evo = Evo::new(None);
+        let mut physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 1885.0,
+        };
+        graphics.status = 2;
+        graphics.active_cars = 1;
+        graphics.is_valid_lap = true;
+        graphics.is_in_pit_lane = true;
+        graphics.normalized_lap_position = Some(0.99);
+        graphics.lap_time_ms = 80_000;
+        graphics.car_coordinates[0] = [300.0, 0.0, 0.0];
+        physics.speed_kmh = 170.0;
+        let mut session = crate::core::Session::new(Game::Evo, evo.capabilities());
+        evo.apply(0.0, physics, graphics.clone(), metadata.clone());
+        session.update(evo.input());
+        graphics.is_in_pit_lane = false;
+        graphics.lap_time_ms = 100;
+        graphics.normalized_lap_position = Some(0.0);
+        physics.packet += 1;
+        evo.apply(0.1, physics, graphics.clone(), metadata.clone());
+        session.update(evo.input());
+        for i in 1..400 {
+            let phase = i as f32 / 400.0;
+            let angle = phase * std::f32::consts::TAU;
+            physics.packet += 1;
+            graphics.lap_time_ms = i * 100;
+            graphics.normalized_lap_position = Some(phase);
+            graphics.car_coordinates[0] = [300.0 * angle.cos(), 0.0, 300.0 * angle.sin()];
+            evo.apply(
+                0.1 + i as f64 * 0.1,
+                physics,
+                graphics.clone(),
+                metadata.clone(),
+            );
+            session.update(evo.input());
+        }
+        physics.packet += 1;
+        graphics.total_lap_count = 1;
+        graphics.last_lap_time_ms = 40_000;
+        graphics.lap_time_ms = 0;
+        graphics.normalized_lap_position = Some(0.0);
+        graphics.car_coordinates[0] = [300.0, 0.0, 0.0];
+        evo.apply(40.1, physics, graphics.clone(), metadata.clone());
+        session.update(evo.input());
+        assert_eq!(evo.input.track.x.len(), 1000);
+        assert_eq!(evo.input.track.y.len(), 1000);
+        assert_eq!(evo.input.track.geometry_revision, 1);
+        assert_eq!(evo.input.track.sectors, EVO_FALLBACK_SECTORS);
+        assert_eq!(session.state.player.log.len(), 1);
+        assert!(session.state.player.log[0].valid);
+        assert!(!session.state.player.log[0].pit);
+
+        for i in 1..400 {
+            let phase = i as f32 / 400.0;
+            let angle = phase * std::f32::consts::TAU;
+            physics.packet += 1;
+            graphics.lap_time_ms = i * 100;
+            graphics.normalized_lap_position = Some(phase);
+            graphics.car_coordinates[0] = [300.0 * angle.cos(), 0.0, 300.0 * angle.sin()];
+            graphics.is_in_pit_lane = i >= 350;
+            evo.apply(
+                40.1 + i as f64 * 0.1,
+                physics,
+                graphics.clone(),
+                metadata.clone(),
+            );
+            session.update(evo.input());
+            if i == 100 {
+                assert!(session.state.player.lap.predicted > 0.0);
+            }
+        }
+        physics.packet += 1;
+        graphics.total_lap_count = 2;
+        graphics.last_lap_time_ms = 40_000;
+        graphics.lap_time_ms = 0;
+        graphics.normalized_lap_position = Some(0.0);
+        evo.apply(80.1, physics, graphics, metadata);
+        session.update(evo.input());
+        assert_eq!(session.state.player.log.len(), 2);
+        assert!(session.state.player.log[1].pit);
+    }
+
+    #[test]
+    fn corroborated_outline_is_promoted_only_at_session_boundary() {
+        let mut evo = Evo::new(None);
+        let mut physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        let mut metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 3141.0,
+        };
+        graphics.status = 2;
+        graphics.active_cars = 1;
+        graphics.normalized_lap_position = Some(0.1);
+        evo.apply(0.0, physics, graphics.clone(), metadata.clone());
+        let circle = |radius: f32| -> Vec<(f32, f32)> {
+            (0..1000)
+                .map(|i| {
+                    let angle = i as f32 * std::f32::consts::TAU / 1000.0;
+                    (radius * angle.cos(), radius * angle.sin())
+                })
+                .collect()
+        };
+        let original = circle(500.0);
+        evo.input.track.x = original.iter().map(|p| p.0).collect();
+        evo.input.track.y = original.iter().map(|p| p.1).collect();
+        evo.input.track.geometry_revision = 1;
+        evo.learner.adopt(&evo.input.track, true);
+        let key = format!("{:016x}", evo.track_key.as_ref().unwrap().hash());
+        for radius in [520.0, 521.0, 519.0] {
+            assert!(evo.outline_history.observe(OutlineCandidate {
+                track_key: key.clone(),
+                topology: RouteTopology::Closed,
+                domain: SamplingDomain::MeasuredDistance,
+                valid: true,
+                session_id: evo.session_epoch,
+                points: circle(radius),
+            }));
+        }
+        physics.packet += 1;
+        evo.apply(0.1, physics, graphics.clone(), metadata.clone());
+        assert_eq!(evo.input.track.x[0], 500.0);
+        assert_eq!(evo.input.track.geometry_revision, 1);
+        metadata.session_name = "Qualifying".into();
+        physics.packet += 1;
+        graphics.lap_time_ms = 0;
+        evo.apply(0.2, physics, graphics, metadata);
+        assert!(evo.input.track.x[0] > 518.0);
+        assert_eq!(evo.input.track.geometry_revision, 2);
+        assert_eq!(evo.input.track.sectors, EVO_FALLBACK_SECTORS);
+    }
+
+    #[test]
+    fn reversed_progress_rejects_lap_before_clean_laps_refine_outline() {
+        let mut evo = Evo::new(None);
+        let mut physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        let mut metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 3141.0,
+        };
+        graphics.status = 2;
+        graphics.active_cars = 1;
+        graphics.is_valid_lap = true;
+        graphics.normalized_lap_position = Some(0.0);
+        graphics.car_coordinates[0] = [500.0, 0.0, 0.0];
+        physics.speed_kmh = 280.0;
+        evo.apply(0.0, physics, graphics.clone(), metadata.clone());
+
+        let mut now = 0.0;
+        let mut first_outline = Vec::new();
+        let mut first_y = Vec::new();
+        for lap in 0..5 {
+            for sample in 1..=400 {
+                now += 0.1;
+                physics.packet += 1;
+                let phase = if lap == 1 && sample == 200 {
+                    // A brief reversal of native progress during the lap.
+                    0.49
+                } else {
+                    (sample % 400) as f32 / 400.0
+                };
+                let angle = phase * std::f32::consts::TAU;
+                // The first valid lap weaves around the consistent later line.
+                let radius = if lap == 0 {
+                    500.0 + 20.0 * (angle * 8.0).sin()
+                } else {
+                    500.0
+                };
+                graphics.normalized_lap_position = Some(phase);
+                graphics.car_coordinates[0] = [radius * angle.cos(), 0.0, radius * angle.sin()];
+                graphics.lap_time_ms = (sample % 400) * 100;
+                if sample == 400 {
+                    graphics.total_lap_count = lap + 1;
+                    graphics.last_lap_time_ms = 40_000;
+                }
+                evo.apply(now, physics, graphics.clone(), metadata.clone());
+            }
+            if lap == 0 {
+                first_outline = evo.input.track.x.clone();
+                first_y = evo.input.track.y.clone();
+                assert_eq!(first_outline.len(), 1000);
+                assert_eq!(evo.outline_history.representative_count(), 1);
+            }
+            if lap == 1 {
+                assert_eq!(evo.outline_history.representative_count(), 1);
+            }
+            assert_eq!(evo.input.track.x, first_outline);
+            assert_eq!(evo.input.track.geometry_revision, 1);
+        }
+        metadata.session_name = "Qualifying".into();
+        graphics.total_lap_count = 0;
+        graphics.lap_time_ms = 0;
+        physics.packet += 1;
+        evo.apply(now + 0.1, physics, graphics, metadata);
+        assert_ne!(evo.input.track.x, first_outline);
+        let radial_error = |x: &[f32], y: &[f32]| {
+            x.iter()
+                .zip(y)
+                .map(|(x, y)| (x.hypot(*y) - 500.0).abs())
+                .sum::<f32>()
+                / x.len() as f32
+        };
+        let replacement = &evo.input.track;
+        assert!(radial_error(&first_outline, &first_y) > 10.0);
+        assert!(radial_error(&replacement.x, &replacement.y) < 1.0);
+        assert_eq!(evo.input.track.geometry_revision, 2);
+        assert_eq!(evo.input.track.sectors, EVO_FALLBACK_SECTORS);
+    }
+
+    #[test]
     fn evo_outline_learner_does_not_invent_sector_boundaries() {
         let mut evo = Evo::new(None);
         for index in 0..3_000 {

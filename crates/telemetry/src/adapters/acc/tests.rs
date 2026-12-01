@@ -197,6 +197,42 @@ fn broadcast_lap_validity_matches_player_and_current_lap() {
 }
 
 #[test]
+fn broadcast_invalidation_reaches_session_and_resets_on_next_lap() {
+    let mut game = Script::new();
+    let mut session = Session::new(Game::Acc, Capabilities::default());
+    game.step(0.1, 2, 0.39, 39.9, vec![]);
+    game.step(0.1, 2, 0.4, 40.0, vec![]);
+    session.update(game.acc.input());
+    assert!(session.state.player.lap.valid);
+
+    game.step(
+        0.1,
+        2,
+        0.5,
+        50.0,
+        vec![player_lap_update(1, 2, 50_000, true)],
+    );
+    session.update(game.acc.input());
+    assert!(!game.acc.input().player.lap_valid);
+    assert!(!session.state.player.lap.valid);
+
+    game.step(
+        0.1,
+        2,
+        0.99,
+        99.9,
+        vec![player_lap_update(1, 2, 99_900, true)],
+    );
+    session.update(game.acc.input());
+    game.gfx.i_last_time = 100_000;
+    game.step(0.1, 3, 0.0, 0.1, vec![]);
+    session.update(game.acc.input());
+    assert!(game.acc.input().player.lap_valid);
+    assert!(session.state.player.lap.valid);
+    assert!(!session.state.player.log.last().unwrap().valid);
+}
+
+#[test]
 #[ignore = "requires the locally supplied ACC online race recording"]
 fn online_race_recording_broadcast_invalidates_laps() {
     use super::recording::{Reader, Replay};
