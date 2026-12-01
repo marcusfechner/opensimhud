@@ -128,6 +128,114 @@ fn car_update(id: u16, pos: u16, spline: f32, laps: u16, last_ms: i32, pit: bool
     )
 }
 
+fn player_lap_update(id: u16, laps: u16, time_ms: i32, invalid: bool) -> Raw {
+    let Raw::Udp(mut packet) = car_update(id, 1, 0.5, laps, 100_000, false) else {
+        unreachable!()
+    };
+    let start = packet.len() - 13;
+    packet[start..start + 4].copy_from_slice(&time_ms.to_le_bytes());
+    packet[start + 9] = u8::from(invalid);
+    packet[start + 10] = u8::from(!invalid);
+    Raw::Udp(packet)
+}
+
+#[test]
+fn broadcast_lap_validity_matches_player_and_current_lap() {
+    let mut game = Script::new();
+    game.step(
+        0.1,
+        2,
+        0.5,
+        50.0,
+        vec![player_lap_update(7, 2, 50_000, true)],
+    );
+    assert!(
+        game.acc.input().player.lap_valid,
+        "another car cannot invalidate the player"
+    );
+    game.step(
+        0.1,
+        2,
+        0.5,
+        50.1,
+        vec![player_lap_update(1, 2, 50_100, true)],
+    );
+    assert!(!game.acc.input().player.lap_valid);
+    game.step(
+        0.1,
+        2,
+        0.99,
+        99.9,
+        vec![player_lap_update(1, 2, 99_900, true)],
+    );
+    game.step(0.1, 2, 0.0, 0.0, vec![]);
+    assert!(
+        game.acc.input().player.lap_valid,
+        "old lap clock must not invalidate the new lap"
+    );
+    game.step(0.1, 3, 0.0, 0.1, vec![]);
+    assert!(
+        game.acc.input().player.lap_valid,
+        "old lap count must not invalidate the new lap"
+    );
+    game.step(0.1, 3, 0.01, 0.2, vec![player_lap_update(1, 3, 200, true)]);
+    assert!(
+        !game.acc.input().player.lap_valid,
+        "a matching new-lap invalidation must count"
+    );
+    game.step(1.1, 3, 0.02, 1.3, vec![]);
+    assert!(
+        game.acc.input().player.lap_valid,
+        "expired updates must not supply validity"
+    );
+    game.gfx.is_valid_lap = 0;
+    game.step(0.1, 3, 0.02, 1.4, vec![]);
+    assert!(
+        !game.acc.input().player.lap_valid,
+        "shared-memory invalidity still counts"
+    );
+}
+
+#[test]
+#[ignore = "requires the locally supplied ACC online race recording"]
+fn online_race_recording_broadcast_invalidates_laps() {
+    use super::recording::{Reader, Replay};
+    let path = std::env::var_os("OPENSIMHUD_ACC_RACE_RECORDING").expect("set recording path");
+    let reader = Reader::new(std::fs::File::open(path).unwrap()).unwrap();
+    let mut acc = Acc::new(Replay::stepped(reader, 0.05), Options::default());
+    let mut invalid_laps = std::collections::BTreeSet::new();
+    let mut session = Session::new(Game::Acc, Capabilities::default());
+    let mut finished_invalid = std::collections::BTreeSet::new();
+    while !acc.source().finished {
+        if acc.poll() == AdapterEvent::Updated && acc.input().session.kind == SessionKind::Race {
+            let input = acc.input();
+            if !input.player.lap_valid {
+                invalid_laps.insert(input.cars[input.player.car].laps + 1);
+            }
+            session.update(input);
+            if !session.state.player.lap.valid {
+                finished_invalid.insert(input.cars[input.player.car].laps + 1);
+            }
+        }
+    }
+    assert!(
+        invalid_laps.contains(&3) && invalid_laps.contains(&8),
+        "{invalid_laps:?}"
+    );
+    assert!(
+        !invalid_laps.contains(&4) && !invalid_laps.contains(&9),
+        "{invalid_laps:?}"
+    );
+    assert!(
+        finished_invalid.contains(&3) && finished_invalid.contains(&8),
+        "{finished_invalid:?}"
+    );
+    assert!(
+        !finished_invalid.contains(&4) && !finished_invalid.contains(&9),
+        "{finished_invalid:?}"
+    );
+}
+
 const RADIUS: f32 = 500.0;
 
 /// A session at a circular test track: the player (car id 1) drives laps of `lap` seconds.

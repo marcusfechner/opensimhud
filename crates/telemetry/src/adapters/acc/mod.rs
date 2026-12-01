@@ -804,7 +804,22 @@ impl<S: Source> Acc<S> {
         }
         pi.lap_time = g.i_current_time.max(0) as f64 / 1000.0;
         pi.sector = g.current_sector_index.max(0) as usize;
-        pi.lap_valid = g.is_valid_lap != 0;
+        // A broadcast update can still describe the previous lap when shared memory has
+        // crossed the line (or vice versa). Only use a fresh, matching player lap: core
+        // latches invalidity, so attributing a stale flag to the next lap is irreversible.
+        let broadcast_invalid = self.cars[self.by_id[&player_id]]
+            .update
+            .as_ref()
+            .filter(|u| {
+                now - self.cars[self.by_id[&player_id]].updated_at
+                    <= (self.opts.update_ms as f64 / 1000.0 * 3.0).max(1.0)
+                    && i32::from(u.laps) == g.completed_laps
+                    && u.current_lap.time_ms.is_some_and(|time| {
+                        (i64::from(time) - i64::from(g.i_current_time)).abs() <= 2_000
+                    })
+            })
+            .is_some_and(|u| u.current_lap.invalid);
+        pi.lap_valid = g.is_valid_lap != 0 && !broadcast_invalid;
         // signed milliseconds, against the best lap of the session (none yet: i32::MAX).
         // Just before the line ACC drops the estimate and reports 0; keep the last delta then.
         if g.i_best_time <= 0 || g.i_best_time == i32::MAX {
