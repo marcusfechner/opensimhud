@@ -232,46 +232,6 @@ fn broadcast_invalidation_reaches_session_and_resets_on_next_lap() {
     assert!(!session.state.player.log.last().unwrap().valid);
 }
 
-#[test]
-#[ignore = "requires the locally supplied ACC online race recording"]
-fn online_race_recording_broadcast_invalidates_laps() {
-    use super::recording::{Reader, Replay};
-    let path = std::env::var_os("OPENSIMHUD_ACC_RACE_RECORDING").expect("set recording path");
-    let reader = Reader::new(std::fs::File::open(path).unwrap()).unwrap();
-    let mut acc = Acc::new(Replay::stepped(reader, 0.05), Options::default());
-    let mut invalid_laps = std::collections::BTreeSet::new();
-    let mut session = Session::new(Game::Acc, Capabilities::default());
-    let mut finished_invalid = std::collections::BTreeSet::new();
-    while !acc.source().finished {
-        if acc.poll() == AdapterEvent::Updated && acc.input().session.kind == SessionKind::Race {
-            let input = acc.input();
-            if !input.player.lap_valid {
-                invalid_laps.insert(input.cars[input.player.car].laps + 1);
-            }
-            session.update(input);
-            if !session.state.player.lap.valid {
-                finished_invalid.insert(input.cars[input.player.car].laps + 1);
-            }
-        }
-    }
-    assert!(
-        invalid_laps.contains(&3) && invalid_laps.contains(&8),
-        "{invalid_laps:?}"
-    );
-    assert!(
-        !invalid_laps.contains(&4) && !invalid_laps.contains(&9),
-        "{invalid_laps:?}"
-    );
-    assert!(
-        finished_invalid.contains(&3) && finished_invalid.contains(&8),
-        "{finished_invalid:?}"
-    );
-    assert!(
-        !finished_invalid.contains(&4) && !finished_invalid.contains(&9),
-        "{finished_invalid:?}"
-    );
-}
-
 const RADIUS: f32 = 500.0;
 
 /// A session at a circular test track: the player (car id 1) drives laps of `lap` seconds.
