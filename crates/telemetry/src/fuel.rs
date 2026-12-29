@@ -3,6 +3,9 @@ use crate::input::Input;
 use crate::model::{Fuel, Game, SessionKind};
 use std::collections::VecDeque;
 
+/// Largest backward step of EVO's lap clock that is not taken as a reset (seconds).
+const EVO_CLOCK_JITTER: f64 = 0.25;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Segment {
     Timed,
@@ -149,10 +152,12 @@ impl FuelTracker {
             }
         }
         let counter = sample.laps > prev.laps;
+        // EVO laps can be short after a pit exit, so there is no minimum on the old clock,
+        // but a small backward step is read jitter, not a lap boundary.
         let clock = if game == Game::Evo && input.track.closed {
             prev.clock.is_finite()
                 && sample.clock.is_finite()
-                && prev.clock > sample.clock
+                && sample.clock + EVO_CLOCK_JITTER < prev.clock
                 && sample.clock >= 0.0
         } else {
             prev.clock > 2.0 && sample.clock + 1.0 < prev.clock
@@ -582,6 +587,34 @@ mod tests {
         let f = evo_sample(&mut tr, &mut i, 0.4, 0.1, 0, 49.8, 4.0, true);
         assert!((f.last_lap_use.unwrap() - 0.2).abs() < 1e-3);
         assert_eq!(f.per_lap, None);
+    }
+
+    #[test]
+    fn evo_clock_jitter_is_not_a_lap_boundary() {
+        let mut tr = FuelTracker::default();
+        let mut i = input();
+        i.cars[0].located = true;
+        evo_sample(&mut tr, &mut i, 0.0, 0.0, 0, 50.0, 0.0, true);
+        evo_sample(&mut tr, &mut i, 0.2, 0.8, 0, 49.9, 2.0, true);
+        evo_sample(&mut tr, &mut i, 0.4, 0.1, 0, 49.8, 4.0, true);
+        let mut before = Fuel::default();
+        for step in 1..=50 {
+            let t = 0.4 + f64::from(step) * 0.2;
+            before = evo_sample(
+                &mut tr,
+                &mut i,
+                t,
+                t - 0.3,
+                0,
+                49.8 - step as f32 * 0.01,
+                4.0 + step as f32 * 2.0,
+                false,
+            );
+        }
+        // A duplicate shared-memory read steps the clock back a few milliseconds.
+        let f = evo_sample(&mut tr, &mut i, 10.6, 10.095, 0, 49.29, 106.0, false);
+        assert_eq!(f.last_lap_use, before.last_lap_use);
+        assert!(f.used_this_lap.unwrap() > before.used_this_lap.unwrap());
     }
 
     #[test]

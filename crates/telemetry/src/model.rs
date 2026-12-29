@@ -141,6 +141,10 @@ pub struct Track {
     /// Revision of the active outline; zero means no outline is selected.
     #[serde(default)]
     pub geometry_revision: u32,
+    /// Car `pct` is timing progress from the start line, not a position along this outline
+    /// (EVO), so maps place located cars by their world position instead.
+    #[serde(default)]
+    pub timing_progress: bool,
 }
 
 fn default_closed() -> bool {
@@ -158,6 +162,7 @@ impl Default for Track {
             y: Vec::new(),
             closed: true,
             geometry_revision: 0,
+            timing_progress: false,
         }
     }
 }

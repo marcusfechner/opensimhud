@@ -26,4 +26,9 @@ closed: boolean,
 /**
  * Revision of the active outline; zero means no outline is selected.
  */
-geometryRevision: number, };
+geometryRevision: number, 
+/**
+ * Car `pct` is timing progress from the start line, not a position along this outline
+ * (EVO), so maps place located cars by their world position instead.
+ */
+timingProgress: boolean, };

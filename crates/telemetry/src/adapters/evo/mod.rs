@@ -150,6 +150,10 @@ pub struct Evo {
     last_change: f64,
     last_open: f64,
     connected: bool,
+    /// Wall-clock start of the current pause, and the total paused time before it. The
+    /// adapter's clock excludes paused time so a pause does not look like a telemetry gap.
+    pause_started: Option<f64>,
+    paused_total: f64,
     learner: ObservedLearner,
     outline_history: CandidateHistory,
     pending_outline: Option<(EvoTrackKey, Track, bool)>,
@@ -256,6 +260,8 @@ impl Evo {
             last_change: 0.0,
             last_open: -1.0,
             connected: false,
+            pause_started: None,
+            paused_total: 0.0,
             learner: ObservedLearner::new(),
             outline_history: CandidateHistory::default(),
             pending_outline: None,
@@ -372,9 +378,16 @@ impl Evo {
                     epoch,
                     outline,
                     native_to_outline,
+                    native_model,
                 })) if epoch == self.session_epoch => {
                     if !self.open_route {
                         self.native_map = native_to_outline;
+                    }
+                    if !self.open_route
+                        && self.native_model.is_none()
+                        && let Some(model) = native_model
+                    {
+                        self.adopt_native_model(model);
                     }
                     if (self.selection_open || self.input.track.x.is_empty())
                         && let Some((track, valid)) = outline
@@ -502,6 +515,74 @@ impl Evo {
         }
     }
 
+    /// Adopt a cached model that arrived after the session started. The timing basis changes,
+    /// so core discards the partial lap measured without it.
+    fn adopt_native_model(&mut self, model: NativeSectorModel) {
+        if model.sector_model_confirmed {
+            self.active_sectors.clone_from(&model.starts);
+            self.input.track.sectors.clone_from(&self.active_sectors);
+        }
+        self.native_model = Some(model);
+        self.native_basis_epoch = self.native_basis_epoch.wrapping_add(1);
+    }
+
+    /// The player's timing phase: native progress measured from the confirmed start line.
+    fn player_phase(&self, native_npos: f64) -> f64 {
+        if self.open_route {
+            return native_npos;
+        }
+        self.native_model.as_ref().map_or(native_npos, |model| {
+            if native_npos == 1.0 && model.origin == 0.0 {
+                1.0
+            } else {
+                (native_npos - model.origin).rem_euclid(1.0)
+            }
+        })
+    }
+
+    /// Opponents are only known by world position, which projects onto the measured outline.
+    /// The player's `pct` is the timing phase, so convert outline fractions into that phase
+    /// to keep every car in one coordinate for ranking, gaps and the flat map. The fitted
+    /// native-to-outline map does this exactly; without it, the player's own projection gives
+    /// the local offset between the two.
+    fn outline_to_phase(
+        &self,
+        player_phase: f64,
+        player_world: Option<(f32, f32)>,
+    ) -> impl Fn(f64) -> f64 + use<> {
+        let exact = self
+            .native_map
+            .as_ref()
+            .filter(|map| {
+                !self.open_route && map.geometry_revision == self.input.track.geometry_revision
+            })
+            .cloned();
+        let origin = self.native_model.as_ref().map_or(0.0, |model| model.origin);
+        let offset = player_world
+            .and_then(|(x, z)| project_to_track(&self.input.track, x, z))
+            .map(|outline| {
+                if self.open_route {
+                    player_phase - outline
+                } else {
+                    signed_progress_delta(outline, player_phase)
+                }
+            });
+        let open = self.open_route;
+        move |outline_pct| {
+            if let Some(raw) = exact
+                .as_ref()
+                .and_then(|map| geometry_mapping::inverse_query(map, outline_pct))
+            {
+                return (raw - origin).rem_euclid(1.0);
+            }
+            match offset {
+                Some(offset) if open => (outline_pct + offset).clamp(0.0, 1.0),
+                Some(offset) => (outline_pct + offset).rem_euclid(1.0),
+                None => outline_pct,
+            }
+        }
+    }
+
     fn break_native_continuity(&mut self) {
         if !self.native_interrupted {
             self.learner.reject_current_lap();
@@ -602,10 +683,16 @@ impl Evo {
             let configuration = s.configuration.to_ascii_lowercase();
             self.open_route =
                 configuration.contains("touristenfahrten") || configuration.contains("tourist");
+            // A live session's worker reads the cached model off this thread and reports it
+            // with `SessionLoaded`; only worker-less sources read it here.
+            let worker_loads = self.live_learning && self.selected_active && key.is_some();
             self.native_model = if self.open_route {
                 None
             } else {
                 next_model.or_else(|| {
+                    if worker_loads {
+                        return None;
+                    }
                     let root = self.track_cache.as_ref()?;
                     let request = SessionRequest {
                         epoch: self.session_epoch,
@@ -687,6 +774,7 @@ impl Evo {
             self.start_worker_session(key.clone(), f64::from(s.track_length));
         }
         self.input.track.length = s.track_length as f64;
+        self.input.track.timing_progress = true;
         self.input.session.generation = self.session_epoch;
         self.input.session.kind = kind;
         // The session lap follows the leader in races; total_lap_count follows the player.
@@ -959,6 +1047,8 @@ impl Evo {
                 self.learner = ObservedLearner::new();
             }
         }
+        let phase = self.player_phase(native_npos);
+        let outline_to_phase = self.outline_to_phase(phase, player_located.then_some((x, z)));
         let count = usize::from(g.active_cars).max(1);
         self.input.cars.clear();
         for slot in 0..count {
@@ -970,9 +1060,9 @@ impl Evo {
             let (x, z) = if located { (raw_x, raw_z) } else { (0.0, 0.0) };
             let is_player = slot == 0;
             let pct = if is_player {
-                0.0
+                phase
             } else if located {
-                project_to_track(&self.input.track, x, z).unwrap_or(0.0)
+                project_to_track(&self.input.track, x, z).map_or(0.0, &outline_to_phase)
             } else {
                 0.0
             };
@@ -1111,18 +1201,6 @@ impl Evo {
             self.outline_previous_sample = Some((now, g.lap_time_ms, x, z));
             self.outline_previous_packet = Some(p.packet);
         }
-        let phase = if !self.open_route {
-            self.native_model.as_ref().map_or(native_npos, |model| {
-                if native_npos == 1.0 && model.origin == 0.0 {
-                    1.0
-                } else {
-                    (native_npos - model.origin).rem_euclid(1.0)
-                }
-            })
-        } else {
-            native_npos
-        };
-        self.input.cars[0].pct = phase;
         self.input.player.sector = sector_at(phase, &self.active_sectors);
         self.input.player.evo_timing = (!self.open_route).then(|| EvoTiming {
             origin_confirmed: self.native_model.is_some(),
@@ -1160,10 +1238,19 @@ impl Evo {
         self.last_open_clock = g.lap_time_ms;
         self.last_open_completed = g.last_lap_time_ms;
 
+        // The race ends when the leader completes the target, and the session lap follows the
+        // leader. Its position on the lap is unknown, so one lap of difference cannot tell a
+        // lapped car from one just behind a leader who has already crossed the line. Two or
+        // more laps of difference are certain laps down: count from the leader there, keeping
+        // the estimate on the safe side (never fewer laps than the player will drive).
         self.input.session.lap_remaining =
             if self.input.session.kind == SessionKind::Race && g.total_session_laps > 0 {
+                let leader_completed =
+                    u32::try_from(g.current_session_lap).map_or(0, |lap| lap.saturating_sub(2));
                 Some(
-                    (f64::from(g.total_session_laps) - f64::from(laps) - self.input.cars[0].pct)
+                    (f64::from(g.total_session_laps)
+                        - f64::from(laps.max(leader_completed))
+                        - self.input.cars[0].pct)
                         .max(0.0),
                 )
             } else {
@@ -1195,9 +1282,21 @@ impl GameAdapter for Evo {
         &self.input
     }
     fn poll(&mut self) -> AdapterEvent {
-        let now = self.started.elapsed().as_secs_f64();
-        if self.pages.is_none() && now - self.last_open >= 1.0 {
-            self.last_open = now;
+        let wall = self.started.elapsed().as_secs_f64();
+        // A paused game can exit without its status ever leaving "paused": this reader's own
+        // handles keep the mapping alive. Reopen the views now and then while the packets are
+        // stale; opening fails once the game has gone.
+        if self.pause_started.is_some()
+            && self.pages.is_some()
+            && wall - self.last_change >= 3.0
+            && wall - self.last_open >= 2.0
+        {
+            self.last_open = wall;
+            self.pages = None;
+            self.pages = live::Pages::open();
+        }
+        if self.pages.is_none() && wall - self.last_open >= 1.0 {
+            self.last_open = wall;
             self.pages = live::Pages::open();
             self.last_packet = None;
         }
@@ -1216,16 +1315,24 @@ impl GameAdapter for Evo {
             && self.last_packet != Some(p.packet)
         {
             self.last_packet = Some(p.packet);
-            self.last_change = now;
+            self.last_change = wall;
         }
         let active = decoded.as_ref().is_some_and(|(_, g, _)| g.status == 2)
             && self.last_packet.is_some()
-            && now - self.last_change < 3.0;
-        let paused = decoded.as_ref().is_some_and(|(_, g, _)| g.status == 3);
-        if !active {
+            && wall - self.last_change < 3.0;
+        let paused = !active && decoded.as_ref().is_some_and(|(_, g, _)| g.status == 3);
+        if paused {
+            self.pause_started.get_or_insert(wall);
+        } else if let Some(at) = self.pause_started.take() {
+            self.paused_total += (wall - at).max(0.0);
+        }
+        // Adapter time stands still while paused, so the first sample after a pause
+        // continues the lap instead of breaking native continuity.
+        let now = self.pause_started.unwrap_or(wall) - self.paused_total;
+        if !active && !paused {
             self.break_native_continuity();
         }
-        if !active && !paused && now - self.last_change >= 3.0 {
+        if !active && !paused && wall - self.last_change >= 3.0 {
             self.pages = None;
             self.last_packet = None;
         }
@@ -2113,6 +2220,86 @@ mod tests {
             );
         }
         assert_eq!(evo.input.track.sectors, EVO_FALLBACK_SECTORS);
+    }
+
+    fn circle_track(evo: &mut Evo) {
+        evo.input.track.closed = true;
+        evo.input.track.x = (0..1000)
+            .map(|i| (500.0 * (std::f64::consts::TAU * i as f64 / 1000.0).cos()) as f32)
+            .collect();
+        evo.input.track.y = (0..1000)
+            .map(|i| (500.0 * (std::f64::consts::TAU * i as f64 / 1000.0).sin()) as f32)
+            .collect();
+    }
+
+    fn on_circle(pct: f64) -> [f32; 3] {
+        let angle = std::f64::consts::TAU * pct;
+        [
+            (500.0 * angle.cos()) as f32,
+            0.0,
+            (500.0 * angle.sin()) as f32,
+        ]
+    }
+
+    #[test]
+    fn opponents_share_the_player_timing_phase() {
+        let mut evo = Evo::new(None);
+        let physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Practice".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 3141.6,
+        };
+        graphics.status = 2;
+        graphics.active_cars = 2;
+        graphics.normalized_lap_position = Some(0.5);
+        graphics.car_coordinates[0] = on_circle(0.3);
+        graphics.car_coordinates[1] = on_circle(0.35);
+        evo.apply(0.0, physics, graphics.clone(), metadata.clone());
+        circle_track(&mut evo);
+        // The timing line sits 0.2 laps before the outline's first point.
+        evo.native_model = Some(NativeSectorModel {
+            origin: 0.1,
+            raw_boundaries: Vec::new(),
+            starts: vec![0.0],
+            sector_model_confirmed: false,
+        });
+        evo.apply(0.05, physics, graphics, metadata);
+        let player = evo.input.cars[0].pct;
+        let opponent = evo.input.cars[1].pct;
+        assert!((player - 0.4).abs() < 1e-9, "{player}");
+        assert!((opponent - 0.45).abs() < 0.002, "{opponent}");
+    }
+
+    #[test]
+    fn race_laps_remaining_counts_from_the_leader_only_when_certainly_lapped() {
+        let mut evo = Evo::new(None);
+        let physics = Physics::decode(&[0; 800]).unwrap();
+        let mut graphics = Graphics::decode(&[0; 8192]).unwrap();
+        let metadata = Static {
+            version: "1.0".into(),
+            game_version: "0.9.1".into(),
+            session_name: "Race".into(),
+            track: "Test".into(),
+            configuration: "GP".into(),
+            track_length: 1000.0,
+        };
+        graphics.total_session_laps = 20;
+        graphics.normalized_lap_position = Some(0.25);
+        // Leader on lap 20, player 18 laps done: possibly just behind, so count the player's.
+        graphics.current_session_lap = 20;
+        graphics.total_lap_count = 18;
+        evo.apply(0.0, physics, graphics.clone(), metadata.clone());
+        assert_eq!(evo.input.session.lap_remaining, Some(1.75));
+        // Two laps behind the leader's lap is at least one lap down.
+        graphics.total_lap_count = 17;
+        graphics.current_session_lap = 20;
+        evo.apply(0.1, physics, graphics, metadata);
+        assert_eq!(evo.input.session.lap_remaining, Some(1.75));
     }
 
     #[test]

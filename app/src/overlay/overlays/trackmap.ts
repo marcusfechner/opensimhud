@@ -12,6 +12,8 @@ interface Geometry {
   offsetX: number;
   offsetY: number;
   closed: boolean;
+  /** Car `pct` is timing progress, not outline position: place cars by world position. */
+  world: boolean;
   sx: Float32Array;
   sy: Float32Array;
   heading: Float32Array;
@@ -104,7 +106,7 @@ HUD.register("trackmap", {
         const x = sx[i] - Math.sin(hd) * offPx, y = sy[i] + Math.cos(hd) * offPx;
         if (k) pit.lineTo(x, y); else pit.moveTo(x, y);
       }
-      return { n, scale: sc, offsetX: ox, offsetY: oy, closed: track.closed, sx, sy, heading: track.heading, sec, full, sectorPaths, pit };
+      return { n, scale: sc, offsetX: ox, offsetY: oy, closed: track.closed, world: track.timingProgress, sx, sy, heading: track.heading, sec, full, sectorPaths, pit };
     }
 
     function normalAt(g: Geometry, pct: number) {
@@ -208,6 +210,11 @@ HUD.register("trackmap", {
     // interpolate along the screen-space polyline (lateral offset is too small to matter at this scale)
     let PX = 0, PY = 0;
     function posOf(g: Geometry, c: ViewCar) {
+      if (g.world) {
+        PX = c.x * g.scale + g.offsetX;
+        PY = c.y * g.scale + g.offsetY;
+        return;
+      }
       const f = g.closed ? c.pct * g.n : Math.max(0, Math.min(1, c.pct)) * (g.n - 1);
       const i = g.closed ? Math.floor(f) % g.n : Math.floor(f);
       const j = g.closed ? (i + 1) % g.n : Math.min(i + 1, g.n - 1), t = f - Math.floor(f);
@@ -263,13 +270,8 @@ HUD.register("trackmap", {
 
       // player last so it sits on top
       const me = s.player.car;
-      if (s.game === "evo") {
-        if (!me.located) return;
-        PX = me.x * g.scale + g.offsetX;
-        PY = me.y * g.scale + g.offsetY;
-      } else {
-        posOf(g, me);
-      }
+      if (g.world && !me.located) return;
+      posOf(g, me);
       const px = PX, py = PY;
       ctx.beginPath();
       ctx.arc(px, py, 9, 0, Math.PI * 2);

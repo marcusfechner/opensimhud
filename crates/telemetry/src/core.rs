@@ -157,14 +157,56 @@ struct PlayerMemo {
     timing_basis_epoch: Option<u64>,
     previous_native: Option<NativeTimingPoint>,
     native_seam_crossed: bool,
-    native_pending_lap: Option<f64>,
+    /// EVO counted a lap and its clock reset has not been paired with it yet.
+    native_pending_lap: Option<NativeCounter>,
     native_pending_history: Option<LapEntry>,
-    native_clock_reset: Option<(f64, f64)>,
+    /// EVO's lap clock reset and the counter has not been paired with it yet.
+    native_clock_reset: Option<NativeClockReset>,
     uncounted_outlap_reset: bool,
+    /// The out-lap measurements wiped at a clock reset that may yet be counted as a lap.
+    outlap_snapshot: Option<OutlapSnapshot>,
+    /// Lap number whose clean sector set each entry of `Lap::best_sectors`, if known.
+    best_sector_laps: Vec<Option<u32>>,
     provisional_trace: ProvisionalTrace,
     corrections: std::collections::VecDeque<u64>,
     fuel: crate::fuel::FuelTracker,
     electronics: Option<(u8, u8, u8, f32, u8)>,
+}
+
+/// EVO's lap counter and lap clock can change a few frames apart. Both events are paired by
+/// the game's own lap clock rather than wall time, so a pause or a reader stall between them
+/// does not split a lap into an estimated entry and a lost completion.
+#[derive(Debug, Clone, Copy)]
+struct NativeCounter {
+    at: f64,
+    /// Lap clock in the frame before the counter advanced: the earliest it can have changed.
+    clock: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct NativeClockReset {
+    at: f64,
+    /// Lap clock just before the reset: the completed lap's running time.
+    prior_clock: f64,
+    /// Lap clock in the frame the reset was seen.
+    clock: f64,
+}
+
+/// Game seconds within which the counter and the clock reset belong to one line crossing.
+const NATIVE_PAIR_WINDOW: f64 = 3.0;
+/// Adapter seconds after which an unpaired event is dropped even if the game clock stands
+/// still. Pairing is checked first, so a reader stall spanning both events still pairs them,
+/// and the EVO adapter's clock excludes pauses.
+const NATIVE_PAIR_TIMEOUT: f64 = 3.0;
+
+#[derive(Debug, Clone)]
+struct OutlapSnapshot {
+    trace: Vec<f64>,
+    last_bin: usize,
+    sector: usize,
+    sectors: Vec<f64>,
+    clean: Vec<bool>,
+    trace_trusted: bool,
 }
 
 impl Default for PlayerMemo {
@@ -192,6 +234,8 @@ impl Default for PlayerMemo {
             native_pending_history: None,
             native_clock_reset: None,
             uncounted_outlap_reset: false,
+            outlap_snapshot: None,
+            best_sector_laps: Vec::new(),
             provisional_trace: ProvisionalTrace::default(),
             corrections: std::collections::VecDeque::new(),
             fuel: crate::fuel::FuelTracker::default(),
@@ -363,16 +407,25 @@ impl Session {
         if index + 1 == self.state.player.log.len() {
             self.state.player.lap.last_sectors.clone_from(&corrected);
         }
+        let corrected_lap = self.state.player.log[index].lap;
+        let eligible = {
+            let entry = &self.state.player.log[index];
+            entry.valid && !entry.pit
+        };
+        let owners = &mut self.player.best_sector_laps;
+        if owners.len() != self.state.player.lap.best_sectors.len() {
+            owners.resize(self.state.player.lap.best_sectors.len(), None);
+        }
         for (sector, &old_time) in old.iter().enumerate() {
-            if self
-                .state
-                .player
-                .lap
-                .best_sectors
-                .get(sector)
-                .is_some_and(|best| (*best - old_time).abs() <= 1e-9)
-            {
-                let best = self
+            let Some(&best) = self.state.player.lap.best_sectors.get(sector) else {
+                continue;
+            };
+            let clean = eligible && self.state.player.log[index].clean.get(sector) == Some(&true);
+            // Only a best this very lap set is replaced by its corrected time. A best from
+            // another lap (possibly no longer in the log) stays unless the correction beats it.
+            let owned = owners[sector] == Some(corrected_lap) && (best - old_time).abs() <= 1e-9;
+            if owned {
+                let retained = self
                     .state
                     .player
                     .log
@@ -383,23 +436,25 @@ impl Session {
                             && entry.sector_source != SectorSource::Estimated
                             && entry.clean.get(sector) == Some(&true)
                     })
-                    .filter_map(|entry| entry.sectors.get(sector).copied())
-                    .filter(|time| *time > 0.0)
-                    .min_by(f64::total_cmp)
-                    .unwrap_or(0.0);
-                self.state.player.lap.best_sectors[sector] = best;
-            } else if self.state.player.log[index].valid
-                && !self.state.player.log[index].pit
-                && self.state.player.log[index].clean.get(sector) == Some(&true)
-                && self
-                    .state
-                    .player
-                    .lap
-                    .best_sectors
-                    .get(sector)
-                    .is_some_and(|best| *best == 0.0 || corrected[sector] < *best)
-            {
+                    .filter_map(|entry| {
+                        let time = *entry.sectors.get(sector)?;
+                        (time > 0.0).then_some((time, entry.lap))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0));
+                match retained {
+                    Some((time, lap)) => {
+                        self.state.player.lap.best_sectors[sector] = time;
+                        owners[sector] = Some(lap);
+                    }
+                    None if !clean => {
+                        self.state.player.lap.best_sectors[sector] = 0.0;
+                        owners[sector] = None;
+                    }
+                    None => {}
+                }
+            } else if clean && (best == 0.0 || corrected[sector] < best) {
                 self.state.player.lap.best_sectors[sector] = corrected[sector];
+                owners[sector] = Some(corrected_lap);
             }
         }
         let best = &self.state.player.lap.best_sectors;
@@ -426,6 +481,7 @@ impl Session {
             || s.track.geometry_sector_starts != input.track.geometry_sector_starts
             || s.track.closed != input.track.closed
             || s.track.geometry_revision != input.track.geometry_revision
+            || s.track.timing_progress != input.track.timing_progress
         {
             s.track = input.track.clone();
         }
@@ -565,6 +621,7 @@ impl Session {
             p.lap.sectors = vec![0.0; sectors];
             p.lap.sector_state = vec![SectorState::Pending; sectors];
             p.lap.best_sectors = vec![0.0; sectors];
+            m.best_sector_laps = vec![None; sectors];
             p.lap.last_sectors = vec![0.0; sectors];
             p.lap.sector_deltas = vec![None; sectors];
             p.lap.last_sector_state = vec![SectorState::Pending; sectors];
@@ -706,14 +763,29 @@ impl Session {
                 m.native_pending_lap = None;
                 m.native_clock_reset = None;
             } else if clock_reset {
-                m.native_clock_reset = Some((input.t, m.lap_time));
+                m.native_clock_reset = Some(NativeClockReset {
+                    at: input.t,
+                    prior_clock: m.lap_time,
+                    clock: pi.lap_time,
+                });
             }
         }
         if clock_reset {
             m.next_valid = Some(true);
             m.native_seam_crossed = false;
             m.uncounted_outlap_reset = pi.evo_timing.is_some() && car.out_lap && !car_in.in_pit;
+            m.outlap_snapshot = None;
             if m.uncounted_outlap_reset {
+                // EVO may not count this out lap, and then the new lap starts here. Keep the
+                // out lap's measurements in case the counter follows after all.
+                m.outlap_snapshot = Some(OutlapSnapshot {
+                    trace: m.trace.clone(),
+                    last_bin: m.last_bin,
+                    sector: m.sector,
+                    sectors: m.sectors.clone(),
+                    clean: m.clean.clone(),
+                    trace_trusted: m.trace_trusted,
+                });
                 m.trace.fill(0.0);
                 m.last_bin = 0;
                 m.sector = 0;
@@ -737,12 +809,16 @@ impl Session {
                 car.pit_laps.retain(|&lap| lap != 1);
             }
         }
+        let previous_clock = m.lap_time;
         m.lap_time = pi.lap_time;
 
         let counted = std::mem::take(&mut m.lap_done);
         let lap_completed = if pi.evo_timing.is_some() {
             if counted {
-                m.native_pending_lap = Some(input.t);
+                m.native_pending_lap = Some(NativeCounter {
+                    at: input.t,
+                    clock: previous_clock,
+                });
                 if !car_in.in_pit {
                     m.native_pending_history = Some(LapEntry {
                         lap: car.laps,
@@ -756,7 +832,29 @@ impl Session {
                     });
                 }
             }
-            if m.native_pending_lap.is_some_and(|at| input.t - at > 3.0) {
+            // Game seconds between the two events, by whichever came first.
+            let pair_gap =
+                m.native_pending_lap
+                    .zip(m.native_clock_reset)
+                    .map(|(counter, reset)| {
+                        if counter.at == reset.at {
+                            0.0
+                        } else if counter.at > reset.at {
+                            counter.clock - reset.clock
+                        } else {
+                            reset.prior_clock - counter.clock
+                        }
+                    });
+            let paired = pair_gap.is_some_and(|gap| (-0.5..=NATIVE_PAIR_WINDOW).contains(&gap))
+                && m.native_clock_reset
+                    .is_some_and(|reset| (car.last_lap - reset.prior_clock).abs() <= 1.0);
+            let counter_expired = !paired
+                && m.native_pending_lap.is_some_and(|counter| {
+                    pair_gap.is_some()
+                        || pi.lap_time - counter.clock > NATIVE_PAIR_WINDOW
+                        || input.t - counter.at > NATIVE_PAIR_TIMEOUT
+                });
+            if counter_expired {
                 m.native_pending_lap = None;
                 if let Some(entry) = m.native_pending_history.take() {
                     p.log.push(entry);
@@ -766,23 +864,30 @@ impl Session {
                     p.stint_laps += 1;
                 }
             }
-            if m.native_clock_reset
-                .is_some_and(|(at, _)| input.t - at > 3.0)
+            if !paired
+                && m.native_clock_reset.is_some_and(|reset| {
+                    pi.lap_time - reset.clock > NATIVE_PAIR_WINDOW
+                        || input.t - reset.at > NATIVE_PAIR_TIMEOUT
+                })
             {
                 m.native_clock_reset = None;
             }
-            let paired = m.native_pending_lap.zip(m.native_clock_reset).is_some_and(
-                |(counter_at, (clock_at, prior_clock))| {
-                    (counter_at - clock_at).abs() <= 3.0
-                        && (car.last_lap - prior_clock).abs() <= 1.0
-                },
-            );
             let pit_completed = counted && car_in.in_pit;
             if paired || pit_completed {
+                // A counted out lap: its measurements were set aside at the clock reset.
+                if paired && let Some(snapshot) = m.outlap_snapshot.take() {
+                    m.trace = snapshot.trace;
+                    m.last_bin = snapshot.last_bin;
+                    m.sector = snapshot.sector;
+                    m.sectors = snapshot.sectors;
+                    m.clean = snapshot.clean;
+                    m.trace_trusted = snapshot.trace_trusted;
+                }
                 m.native_pending_lap = None;
                 m.native_pending_history = None;
                 m.native_clock_reset = None;
                 m.uncounted_outlap_reset = false;
+                m.outlap_snapshot = None;
             }
             paired || pit_completed
         } else {
@@ -804,12 +909,14 @@ impl Session {
             }
             let clean = m.valid && !m.sector_pit && !car.out_lap && !pit;
             m.clean[sectors - 1] = clean;
-            close_sector(
+            if close_sector(
                 lap,
                 sectors - 1,
                 m.sectors[sectors - 1],
                 clean && timing_trusted && m.trace_trusted,
-            );
+            ) {
+                m.best_sector_laps[sectors - 1] = Some(car.laps);
+            }
             m.trace[BINS] = lt;
             // The last sampled position can be a little short of the line because the game
             // resets lap time and increments its lap counter before the adapter's position
@@ -910,13 +1017,9 @@ impl Session {
         match &mut m.next_valid {
             // no lap counted for a while: the clock restarted without crossing the line
             // (back to the pits, session reset), so the new lap is the one running
-            Some(v)
-                if pi.lap_time > NEXT_LAP_WAIT
-                    && !m
-                        .native_clock_reset
-                        .is_some_and(|(at, _)| input.t - at <= 3.0) =>
-            {
+            Some(v) if pi.lap_time > NEXT_LAP_WAIT && m.native_clock_reset.is_none() => {
                 let uncounted_outlap = m.uncounted_outlap_reset && car.out_lap;
+                m.outlap_snapshot = None;
                 if uncounted_outlap {
                     car.out_lap = false;
                     car.pit_laps.retain(|&lap| lap != car_in.laps + 1);
@@ -1093,7 +1196,7 @@ impl Session {
                 // a skipped split (a sector index jump) has no real time of its own
                 let clean = m.valid && !m.sector_pit && !car.out_lap && k == m.sector;
                 m.clean[k] = clean;
-                close_sector(
+                if close_sector(
                     lap,
                     k,
                     m.sectors[k],
@@ -1101,7 +1204,10 @@ impl Session {
                         && timing_trusted
                         && m.trace_trusted
                         && (pi.evo_timing.is_none() || native_crossing.is_some()),
-                );
+                ) {
+                    // The running lap is logged under the next completed-lap count.
+                    m.best_sector_laps[k] = Some(car_in.laps + 1);
+                }
                 // time gained since the last split goes to the sector just left
                 lap.sector_deltas[k] =
                     (reference && k == m.sector).then_some(lap.delta - m.sector_start);
@@ -1301,10 +1407,11 @@ fn copy_identity(car: &mut Car, ci: &CarInput) {
 }
 
 /// Finish sector `k` in `time`: its color, and a new best sector if it was driven clean.
-fn close_sector(lap: &mut Lap, k: usize, time: f64, clean: bool) {
+/// Close sector `k` of the running lap; returns whether it set a new best sector.
+fn close_sector(lap: &mut Lap, k: usize, time: f64, clean: bool) -> bool {
     if !clean || !time.is_finite() || time <= 0.0 {
         lap.sector_state[k] = SectorState::Invalid;
-        return;
+        return false;
     }
     lap.sector_state[k] = if lap.best_sectors[k] == 0.0 || time < lap.best_sectors[k] {
         SectorState::Sb
@@ -1318,7 +1425,9 @@ fn close_sector(lap: &mut Lap, k: usize, time: f64, clean: bool) {
         } else {
             0.0
         };
+        return true;
     }
+    false
 }
 
 #[cfg(test)]
@@ -2397,6 +2506,103 @@ mod tests {
         assert!(!s.state.cars[0].out_lap);
         assert!(!s.state.cars[0].pit_laps.contains(&1));
         assert!(s.state.player.log.is_empty());
+    }
+
+    #[test]
+    fn evo_counter_and_clock_reset_pair_across_a_reader_stall() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.9)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 99.8;
+        s.update(&inp);
+        s.state.cars[0].out_lap = false;
+        inp.t = 0.1;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 100.0;
+        inp.player.lap_time = 99.9;
+        s.update(&inp);
+        // The reader stalls for four seconds; the reset is first seen after it.
+        inp.t = 4.1;
+        inp.cars[0].pct = 0.04;
+        inp.player.lap_time = 4.0;
+        s.update(&inp);
+        assert_eq!(s.state.player.lap.last, 100.0);
+        assert_eq!(s.state.player.lap.best, 100.0);
+        assert_eq!(s.state.player.log.len(), 1);
+        inp.t = 8.0;
+        inp.player.lap_time = 7.9;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+    }
+
+    #[test]
+    fn evo_counted_outlap_keeps_its_sectors() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.cars[0].in_pit = true;
+        s.update(&inp);
+        for (t, clock, pct, sector) in [
+            (1.0, 10.0, 0.2, 0),
+            (2.0, 50.0, 0.6, 1),
+            (2.9, 99.0, 0.99, 1),
+        ] {
+            inp.t = t;
+            inp.cars[0].in_pit = false;
+            inp.cars[0].pct = pct;
+            inp.player.lap_time = clock;
+            inp.player.sector = sector;
+            s.update(&inp);
+        }
+        assert!(s.state.cars[0].out_lap);
+        // The clock resets first; EVO then counts the out lap a moment later.
+        inp.t = 3.0;
+        inp.cars[0].pct = 0.001;
+        inp.player.lap_time = 0.1;
+        inp.player.sector = 0;
+        s.update(&inp);
+        inp.t = 3.5;
+        inp.cars[0].pct = 0.005;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 99.1;
+        inp.player.lap_time = 0.6;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+        let sectors = &s.state.player.log[0].sectors;
+        assert!((sectors[0] - 50.0).abs() < 1e-9, "{sectors:?}");
+        assert!((sectors[1] - 49.1).abs() < 1e-9, "{sectors:?}");
+    }
+
+    #[test]
+    fn official_correction_keeps_a_best_sector_set_by_another_lap() {
+        let mut session = Session::new(Game::Evo, Capabilities::default());
+        session.session_generation = Some(1);
+        session.state.player.lap.best_sectors = vec![20.0, 80.0];
+        // Lap 3 set the S1 best and has since left the log.
+        session.player.best_sector_laps = vec![Some(3), Some(5)];
+        session.state.player.log.push(LapEntry {
+            lap: 5,
+            time: 100.0,
+            sectors: vec![20.0, 80.0],
+            sector_source: SectorSource::Native,
+            clean: vec![true, true],
+            valid: true,
+            fuel: None,
+            pit: false,
+        });
+        let mut inp = input(vec![car(0, 5, 0.2)]);
+        inp.player.correction_only = true;
+        inp.player.official_lap = Some(crate::input::OfficialLapResult {
+            epoch: 1,
+            completed_laps: 5,
+            lap_ms: 100_000,
+            sector_ms: vec![20_500, 79_500],
+            fingerprint: 1,
+        });
+        session.update(&inp);
+        assert_eq!(session.state.player.lap.best_sectors, [20.0, 79.5]);
+        assert_eq!(session.state.player.lap.theoretical, 99.5);
     }
 
     #[test]

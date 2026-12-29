@@ -133,6 +133,9 @@ pub(super) enum WorkerResult {
         epoch: u64,
         outline: Option<(Track, bool)>,
         native_to_outline: Option<NativeToOutlineMap>,
+        /// The confirmed native timing model read from the cache, so the polling thread
+        /// never reads it from disk itself.
+        native_model: Option<NativeSectorModel>,
     },
     NativeModel {
         epoch: u64,
@@ -1654,6 +1657,9 @@ fn worker_loop(
                     native_to_outline: geometry
                         .as_ref()
                         .and_then(|file| file.native_to_outline.clone()),
+                    native_model: native_cache
+                        .as_ref()
+                        .and_then(NativeSectorFileV1::confirmed_model),
                 };
                 pending_results.push_back(result);
             }

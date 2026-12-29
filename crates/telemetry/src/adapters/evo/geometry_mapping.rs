@@ -67,6 +67,31 @@ pub(super) fn query(map: &NativeToOutlineMap, raw_npos: f64) -> Option<f64> {
     Some((a + step * (x - index as f64)).rem_euclid(1.0))
 }
 
+/// Invert a validated map: the native position at which the outline reaches `outline_pct`.
+pub(super) fn inverse_query(map: &NativeToOutlineMap, outline_pct: f64) -> Option<f64> {
+    if !outline_pct.is_finite() || map.raw_npos_knots.len() != 256 {
+        return None;
+    }
+    let target = outline_pct.rem_euclid(1.0);
+    for index in 0..256 {
+        let a = map.raw_npos_knots[index];
+        let b = map.raw_npos_knots[(index + 1) % 256];
+        if !a.is_finite() || !b.is_finite() || !(0.0..1.0).contains(&a) || !(0.0..1.0).contains(&b)
+        {
+            return None;
+        }
+        let step = (b - a).rem_euclid(1.0);
+        if step <= 0.0 || step > 0.04 {
+            return None;
+        }
+        let offset = (target - a).rem_euclid(1.0);
+        if offset < step {
+            return Some(((index as f64 + offset / step) / 256.0).rem_euclid(1.0));
+        }
+    }
+    None
+}
+
 fn fit_run(outline: &GeometryOutline, run: &GeometryCalibrationRun) -> Option<Vec<f64>> {
     if !outline.closed
         || outline.x.len() != 1000
@@ -287,6 +312,17 @@ mod tests {
             assert!(cyclic_delta(expected, query(&map, raw).unwrap()).abs() < 0.001);
         }
         assert_eq!(map.source_fingerprints, [7]);
+    }
+
+    #[test]
+    fn inverse_query_round_trips_through_the_seam() {
+        let (outline, run) = circle();
+        let map = fit(&outline, &[run]).unwrap();
+        for raw in [0.0, 0.2, 0.5, 0.805, 0.81, 0.99] {
+            let outline_pct = query(&map, raw).unwrap();
+            let back = inverse_query(&map, outline_pct).unwrap();
+            assert!(cyclic_delta(raw, back).abs() < 1e-6, "{raw} -> {back}");
+        }
     }
 
     #[test]

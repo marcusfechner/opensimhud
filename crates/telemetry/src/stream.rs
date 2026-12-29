@@ -181,7 +181,7 @@ pub struct HistoryFrame {
     pub cars: Vec<CarHistory>,
 }
 
-type TrackSignature = (String, usize, u64, u64, Option<u64>, bool, u32);
+type TrackSignature = (String, usize, u64, u64, Option<u64>, bool, u32, bool);
 
 /// Decides which frames are due. `now` is monotonic wall-clock seconds, so rates hold even
 /// while the sim is paused.
@@ -246,6 +246,7 @@ impl Publisher {
             t.geometry_sector_starts.as_deref().map(sectors_signature),
             t.closed,
             t.geometry_revision,
+            t.timing_progress,
         );
         if self.track.as_ref() != Some(&track_sig) {
             self.track = Some(track_sig);
