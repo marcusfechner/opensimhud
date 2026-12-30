@@ -1258,6 +1258,33 @@ impl Evo {
             };
         true
     }
+
+    /// Whether the game is running (`active`) or paused, from one read of the pages: the
+    /// physics packet number and the graphics status. Tracks packet freshness and pause time.
+    fn link_state(&mut self, wall: f64, sample: Option<(i32, i32)>) -> (bool, bool) {
+        let status = sample.map(|(_, status)| status);
+        if let Some((packet, _)) = sample
+            && self.last_packet != Some(packet)
+        {
+            self.last_packet = Some(packet);
+            self.last_change = wall;
+        }
+        // Resuming: physics is read before graphics, so one read can pair the running status
+        // with the packet from before the pause. The pause is not staleness: the packet gets
+        // the usual time to move on from here.
+        if status == Some(2) && self.pause_started.is_some() {
+            self.last_change = wall;
+        }
+        let active =
+            status == Some(2) && self.last_packet.is_some() && wall - self.last_change < 3.0;
+        let paused = !active && status == Some(3);
+        if paused {
+            self.pause_started.get_or_insert(wall);
+        } else if let Some(at) = self.pause_started.take() {
+            self.paused_total += (wall - at).max(0.0);
+        }
+        (active, paused)
+    }
 }
 
 impl GameAdapter for Evo {
@@ -1311,21 +1338,8 @@ impl GameAdapter for Evo {
                 Static::decode(s)?,
             ))
         });
-        if let Some((p, _, _)) = &decoded
-            && self.last_packet != Some(p.packet)
-        {
-            self.last_packet = Some(p.packet);
-            self.last_change = wall;
-        }
-        let active = decoded.as_ref().is_some_and(|(_, g, _)| g.status == 2)
-            && self.last_packet.is_some()
-            && wall - self.last_change < 3.0;
-        let paused = !active && decoded.as_ref().is_some_and(|(_, g, _)| g.status == 3);
-        if paused {
-            self.pause_started.get_or_insert(wall);
-        } else if let Some(at) = self.pause_started.take() {
-            self.paused_total += (wall - at).max(0.0);
-        }
+        let (active, paused) =
+            self.link_state(wall, decoded.as_ref().map(|(p, g, _)| (p.packet, g.status)));
         // Adapter time stands still while paused, so the first sample after a pause
         // continues the lap instead of breaking native continuity.
         let now = self.pause_started.unwrap_or(wall) - self.paused_total;
@@ -1660,6 +1674,21 @@ impl Physics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resuming_from_a_long_pause_stays_connected_while_physics_catches_up() {
+        let mut evo = Evo::new(None);
+        assert_eq!(evo.link_state(0.0, Some((1, 2))), (true, false));
+        assert_eq!(evo.link_state(1.0, Some((1, 3))), (false, true));
+        assert_eq!(evo.link_state(11.0, Some((1, 3))), (false, true));
+        // One read pairs the running status with the packet from before the pause.
+        assert_eq!(evo.link_state(11.1, Some((1, 2))), (true, false));
+        assert!(evo.pause_started.is_none());
+        assert!((evo.paused_total - 10.1).abs() < 1e-9);
+        assert_eq!(evo.link_state(11.2, Some((2, 2))), (true, false));
+        // A game that stops updating after the resume is still noticed.
+        assert_eq!(evo.link_state(14.3, Some((2, 2))), (false, false));
+    }
 
     #[test]
     fn graphics_native_progress_decodes_only_offset_1244_and_rejects_invalid_values() {

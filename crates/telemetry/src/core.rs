@@ -181,6 +181,8 @@ struct NativeCounter {
     at: f64,
     /// Lap clock in the frame before the counter advanced: the earliest it can have changed.
     clock: f64,
+    /// Lap clock in the frame the counter advance was seen: the latest it can have changed.
+    seen_clock: f64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -198,6 +200,8 @@ const NATIVE_PAIR_WINDOW: f64 = 3.0;
 /// still. Pairing is checked first, so a reader stall spanning both events still pairs them,
 /// and the EVO adapter's clock excludes pauses.
 const NATIVE_PAIR_TIMEOUT: f64 = 3.0;
+/// Lap clock up to which a lap has measured nothing yet, as on the grid before the start.
+const NATIVE_FRESH_LAP_CLOCK: f64 = 1.0;
 
 #[derive(Debug, Clone)]
 struct OutlapSnapshot {
@@ -626,6 +630,8 @@ impl Session {
             p.lap.sector_deltas = vec![None; sectors];
             p.lap.last_sector_state = vec![SectorState::Pending; sectors];
             p.lap.last_sector_deltas = vec![None; sectors];
+            // Out-lap measurements split by the old sector layout cannot be restored.
+            m.outlap_snapshot = None;
         }
 
         // physics and electronics, straight through
@@ -692,6 +698,16 @@ impl Session {
                     m.sectors.fill(0.0);
                     m.clean.fill(false);
                     m.sector = pi.sector.min(sectors - 1);
+                    // A lap whose clock has barely run (the grid, a fresh start) has nothing
+                    // measured under the old basis, so it is judged by the new one alone.
+                    // Mid-lap, the restarted trace misses the lap so far and stays untrusted.
+                    if pi.lap_time <= NATIVE_FRESH_LAP_CLOCK {
+                        m.trace_trusted = true;
+                    }
+                }
+                // A set-aside out lap was measured under the old basis.
+                if let Some(snapshot) = &mut m.outlap_snapshot {
+                    snapshot.trace_trusted = false;
                 }
                 m.previous_native = None;
                 m.native_seam_crossed = false;
@@ -818,6 +834,7 @@ impl Session {
                 m.native_pending_lap = Some(NativeCounter {
                     at: input.t,
                     clock: previous_clock,
+                    seen_clock: pi.lap_time,
                 });
                 if !car_in.in_pit {
                     m.native_pending_history = Some(LapEntry {
@@ -832,7 +849,24 @@ impl Session {
                     });
                 }
             }
-            // Game seconds between the two events, by whichever came first.
+            // EVO can publish the completed lap time a frame after its counter: the counter
+            // frame recorded the lap before. Take the new time while the counter is pending.
+            if m.native_pending_lap.is_some()
+                && car_in.laps == car.laps
+                && car_in.last_lap > 0.0
+                && car_in.last_lap != car.last_lap
+            {
+                car.last_lap = car_in.last_lap;
+                if let Some(time) = car.lap_times.last_mut() {
+                    *time = car_in.last_lap;
+                }
+                if let Some(entry) = &mut m.native_pending_history {
+                    entry.time = car_in.last_lap;
+                }
+            }
+            // Game seconds between the two events, by whichever came first: the least the
+            // frames they were seen in allow, so a reader stall before either one does not
+            // count as time between them.
             let pair_gap =
                 m.native_pending_lap
                     .zip(m.native_clock_reset)
@@ -842,16 +876,19 @@ impl Session {
                         } else if counter.at > reset.at {
                             counter.clock - reset.clock
                         } else {
-                            reset.prior_clock - counter.clock
+                            reset.prior_clock - counter.seen_clock
                         }
                     });
-            let paired = pair_gap.is_some_and(|gap| (-0.5..=NATIVE_PAIR_WINDOW).contains(&gap))
+            let in_window = pair_gap.is_some_and(|gap| (-0.5..=NATIVE_PAIR_WINDOW).contains(&gap));
+            let paired = in_window
                 && m.native_clock_reset
                     .is_some_and(|reset| (car.last_lap - reset.prior_clock).abs() <= 1.0);
+            // Within the window only the completed lap time can disagree, and EVO can publish
+            // it a frame late: keep waiting for it until the timeout.
             let counter_expired = !paired
                 && m.native_pending_lap.is_some_and(|counter| {
-                    pair_gap.is_some()
-                        || pi.lap_time - counter.clock > NATIVE_PAIR_WINDOW
+                    (pair_gap.is_some() && !in_window)
+                        || pi.lap_time - counter.seen_clock > NATIVE_PAIR_WINDOW
                         || input.t - counter.at > NATIVE_PAIR_TIMEOUT
                 });
             if counter_expired {
@@ -875,13 +912,23 @@ impl Session {
             let pit_completed = counted && car_in.in_pit;
             if paired || pit_completed {
                 // A counted out lap: its measurements were set aside at the clock reset.
-                if paired && let Some(snapshot) = m.outlap_snapshot.take() {
-                    m.trace = snapshot.trace;
-                    m.last_bin = snapshot.last_bin;
-                    m.sector = snapshot.sector;
-                    m.sectors = snapshot.sectors;
-                    m.clean = snapshot.clean;
-                    m.trace_trusted = snapshot.trace_trusted;
+                if paired && m.uncounted_outlap_reset {
+                    match m
+                        .outlap_snapshot
+                        .take()
+                        .filter(|snapshot| snapshot.sectors.len() == sectors)
+                    {
+                        Some(snapshot) => {
+                            m.trace = snapshot.trace;
+                            m.last_bin = snapshot.last_bin;
+                            m.sector = snapshot.sector;
+                            m.sectors = snapshot.sectors;
+                            m.clean = snapshot.clean;
+                            m.trace_trusted = snapshot.trace_trusted;
+                        }
+                        // The sector layout changed since: what is left is not this lap's.
+                        None => m.trace_trusted = false,
+                    }
                 }
                 m.native_pending_lap = None;
                 m.native_pending_history = None;
@@ -2572,6 +2619,196 @@ mod tests {
         let sectors = &s.state.player.log[0].sectors;
         assert!((sectors[0] - 50.0).abs() < 1e-9, "{sectors:?}");
         assert!((sectors[1] - 49.1).abs() < 1e-9, "{sectors:?}");
+    }
+
+    #[test]
+    fn evo_counter_waits_for_a_completed_lap_time_published_a_frame_late() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 1, 0.9)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.player.lap_valid = true;
+        inp.cars[0].last_lap = 98.0;
+        inp.player.lap_time = 99.8;
+        s.update(&inp);
+        s.state.cars[0].out_lap = false;
+        // Counter and clock reset in one frame, but the completed lap time is the lap before.
+        inp.t = 0.1;
+        inp.cars[0].laps = 2;
+        inp.cars[0].pct = 0.001;
+        inp.player.lap_time = 0.05;
+        s.update(&inp);
+        assert!(s.state.player.log.is_empty());
+        inp.t = 0.15;
+        inp.cars[0].last_lap = 99.85;
+        inp.player.lap_time = 0.1;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+        assert_eq!(s.state.player.log[0].time, 99.85);
+        assert_eq!(s.state.player.lap.last, 99.85);
+        assert_eq!(s.state.player.lap.best, 99.85);
+        assert_eq!(s.state.cars[0].lap_times, [99.85]);
+        inp.t = 4.0;
+        inp.player.lap_time = 3.95;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+    }
+
+    #[test]
+    fn evo_counter_before_reset_pairs_after_a_stall_before_the_counter() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.9)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.player.lap_valid = true;
+        inp.player.lap_time = 95.0;
+        s.update(&inp);
+        s.state.cars[0].out_lap = false;
+        // The reader stalls about four seconds; the counter is seen first after it.
+        inp.t = 4.0;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 100.0;
+        inp.cars[0].pct = 0.99;
+        inp.player.lap_time = 99.9;
+        s.update(&inp);
+        inp.t = 4.05;
+        inp.player.lap_time = 99.95;
+        s.update(&inp);
+        inp.t = 4.1;
+        inp.cars[0].pct = 0.001;
+        inp.player.lap_time = 0.05;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+        assert_eq!(s.state.player.lap.last, 100.0);
+        assert_eq!(s.state.player.lap.best, 100.0);
+        inp.t = 8.0;
+        inp.player.lap_time = 3.95;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+    }
+
+    fn evo_trust_after_model_arrives_at(lap_time: f64) -> bool {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.98)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            continuous: true,
+            basis_epoch: 1,
+            ..Default::default()
+        });
+        inp.player.lap_time = lap_time;
+        s.update(&inp);
+        assert!(!s.player.trace_trusted);
+        // The worker reports the cached, confirmed model a few frames later.
+        inp.t = 0.1;
+        inp.player.lap_time = lap_time + 0.1;
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            origin_confirmed: true,
+            sectors_confirmed: true,
+            continuous: true,
+            basis_epoch: 2,
+        });
+        s.update(&inp);
+        s.player.trace_trusted
+    }
+
+    #[test]
+    fn evo_model_arriving_before_the_lap_clock_runs_trusts_the_lap() {
+        assert!(evo_trust_after_model_arrives_at(0.0));
+    }
+
+    #[test]
+    fn evo_model_arriving_mid_lap_leaves_the_restarted_lap_untrusted() {
+        assert!(!evo_trust_after_model_arrives_at(40.0));
+    }
+
+    #[test]
+    fn evo_counted_outlap_survives_a_sector_layout_change() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming::default());
+        inp.cars[0].in_pit = true;
+        s.update(&inp);
+        for (t, clock, pct, sector) in [
+            (1.0, 10.0, 0.2, 0),
+            (2.0, 50.0, 0.6, 1),
+            (2.9, 99.0, 0.99, 1),
+        ] {
+            inp.t = t;
+            inp.cars[0].in_pit = false;
+            inp.cars[0].pct = pct;
+            inp.player.lap_time = clock;
+            inp.player.sector = sector;
+            s.update(&inp);
+        }
+        inp.t = 3.0;
+        inp.cars[0].pct = 0.001;
+        inp.player.lap_time = 0.1;
+        inp.player.sector = 0;
+        s.update(&inp);
+        // A cached model with another sector layout is adopted inside the pair window.
+        inp.t = 3.2;
+        inp.track.sectors = vec![0.0, 0.3, 0.6];
+        inp.player.lap_time = 0.3;
+        inp.player.evo_timing.as_mut().unwrap().basis_epoch = 1;
+        s.update(&inp);
+        inp.t = 3.5;
+        inp.cars[0].pct = 0.005;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 99.1;
+        inp.player.lap_time = 0.6;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+        let entry = &s.state.player.log[0];
+        assert_eq!(entry.sectors.len(), 3);
+        assert_eq!(entry.sector_source, SectorSource::Estimated);
+    }
+
+    #[test]
+    fn evo_counted_outlap_measured_under_an_old_basis_is_estimated() {
+        let mut s = Session::new(Game::Evo, Capabilities::default());
+        let mut inp = input(vec![car(0, 0, 0.1)]);
+        inp.player.evo_timing = Some(crate::input::EvoTiming {
+            origin_confirmed: true,
+            sectors_confirmed: true,
+            continuous: true,
+            basis_epoch: 1,
+        });
+        inp.cars[0].in_pit = true;
+        s.update(&inp);
+        for (t, clock, pct, sector) in [
+            (1.0, 10.0, 0.2, 0),
+            (1.9, 49.9, 0.49, 0),
+            (2.0, 50.0, 0.51, 1),
+            (2.9, 99.0, 0.99, 1),
+        ] {
+            inp.t = t;
+            inp.cars[0].in_pit = false;
+            inp.cars[0].pct = pct;
+            inp.player.lap_time = clock;
+            inp.player.sector = sector;
+            s.update(&inp);
+        }
+        inp.t = 3.0;
+        inp.cars[0].pct = 0.001;
+        inp.player.lap_time = 0.1;
+        inp.player.sector = 0;
+        s.update(&inp);
+        inp.t = 3.2;
+        inp.player.lap_time = 0.3;
+        inp.player.evo_timing.as_mut().unwrap().basis_epoch = 2;
+        s.update(&inp);
+        inp.t = 3.5;
+        inp.cars[0].pct = 0.005;
+        inp.cars[0].laps = 1;
+        inp.cars[0].last_lap = 99.1;
+        inp.player.lap_time = 0.6;
+        s.update(&inp);
+        assert_eq!(s.state.player.log.len(), 1);
+        let entry = &s.state.player.log[0];
+        assert!(
+            (entry.sectors[0] - 49.95).abs() < 1e-6,
+            "{:?}",
+            entry.sectors
+        );
+        assert_eq!(entry.sector_source, SectorSource::Estimated);
     }
 
     #[test]
