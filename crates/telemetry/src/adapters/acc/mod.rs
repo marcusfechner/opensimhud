@@ -580,7 +580,7 @@ impl<S: Source> Acc<S> {
         };
         (s.flag, s.yellow_sector) = flag(&g);
         s.pit_window = st.and_then(|s| {
-            (s.pit_window_end > s.pit_window_start && s.pit_window_start > 0).then(|| PitWindow {
+            (s.pit_window_end > s.pit_window_start && s.pit_window_start > 0).then_some(PitWindow {
                 open: s.pit_window_start as f64 / 1000.0,
                 close: s.pit_window_end as f64 / 1000.0,
             })
